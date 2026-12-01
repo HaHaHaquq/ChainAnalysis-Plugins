@@ -1,125 +1,152 @@
-# FlowSight
+# ChainAnalysis-Plugins
 
-> **C/C++ 实时双向调用关系、隐式回调追踪、栈深体检 (WCS) 与移植边界透视 — VS Code 插件 + Rust 常驻引擎**
+> **面向嵌入式 C/C++、RTOS 与 Linux 驱动的 VS Code 全景调用链、隐式回调、函数逻辑透视 (X-Ray) 与移植边界工作台**
 
-`FlowSight` 是一款面向 **嵌入式 MCU/RTOS 研发**、**Linux 内核与驱动模块开发** 以及 **通用 C/C++ 开源库阅读与移植** 的高性能 VS Code 插件。
-
-它融合了 **Source Insight 经典的「光标跟随实时双向关系图（Relation Window）」** 与现代静态数据流分析能力：**无需执行编译（0 构建环境强依赖）**，即可在极低 CPU 占用下精确还原直接调用、结构体 `.ops` 函数指针表、多跳异步中断/Workqueue 回调、C++ 虚函数分发、最坏栈深水位（WCS）以及跨平台代码移植依赖闭包。
+`ChainAnalysis-Plugins` 将 **ChainAnalysis 的全景可视化工作台**（四层架构泳道、智能功能卡、功能导览、四生命线时序图、单函数逻辑透视、WCS 栈深热力图与一键移植打包）与 **Rust 常驻增量静态分析守护进程 (`flowsightd`)** 深度整合进 VS Code，**无需编译环境（Zero-Build）即可开箱即用**。
 
 ---
 
-## 一、 核心特性总览
+## 一、 核心能力
 
-1. **⚡ Source Insight 级「光标即焦点」实时双向蝴蝶图（默认右侧分屏对照，支持拖入底部面板）**
-   - 在 VS Code 原生编辑器中点击任意函数定义、调用行或结构体函数指针成员（120ms 防抖），右侧分屏 `< 5ms` 实时生成双向蝴蝶结构图：
-     - **左侧上游 (`Called By / Triggered By / Ops Bound`)**：谁调用了它、挂载在哪个驱动操作表（如 `file_operations` / `platform_driver` / 自定义 `.ops`）、由哪个中断或异步队列触发；
-     - **中心焦点 (`Focus Symbol`)**：函数签名、所属架构层、自身局部栈帧大小；
-     - **右侧下游 (`Calls / Dispatches To`)**：按源码行号顺序排列的子调用、通过函数指针实际分发的目标实现、分支守卫条件（`if / switch-case`）。
-   - 支持 **`🔒 锁定焦点 (Pin/Lock)`**（锁定时跨文件随意跳转阅读代码，关系图定格不跑丢）、**`◀ / ▶` 焦点浏览历史栈** 以及 **`[+N]` 按需逐级懒展开**（彻底告别全库蜘蛛网）。
+### 1. 全景调用链与移植工作台（Studio View）
+- **四大核心视图一键切换**：
+  - **功能导览（`STORY`）**：按阶段梳理核心执行故事、全局数据接力棒与文件概览；
+  - **无界画布（`CANVAS`）**：智能功能卡（栈帧字节数、大栈告警、读写全局变量、内嵌代码切片、`+N` 子树折叠）+ **单击任意卡片双向全链路聚焦高亮**；
+  - **四层架构泳道（`SWIMLANE`）**：`APP` / `CORE` / `CALLBACK` / `HAL` 四层真实泳道，支持**直接拖拽函数卡片跨泳道重新分层**并同步更新移植边界；
+  - **时序生命线（`SEQUENCE`）**：4 条架构生命线跨层时序调用视图。
+- **交互式避障连线与条件透视**：区分直接调用、函数指针绑定、异步回调流光动画、`__weak` 强弱符号覆写；点击任意连线查看**触发前置条件**、**回调注册溯源**并一键跳转到 VS Code 对应源码行。
+- **WCS 最坏栈深体检 & 移植边界导出**：自动估算静态栈深并检测递归环、支持粘贴 GCC `-fstack-usage` (`.su`) 真实栈深校准、在编辑器生成 `port_<feature>_adapter.c` 骨架、一键导出独立移植源码包及 AI 深度移植 Prompt。
 
-2. **🔗 免编译高精度解析（告别正则模糊匹配乱连）**
-   - **多领域免编译工程感知（Zero-Build Project Discovery）**：原生静态解析 `compile_commands.json`、Linux 内核 `Kbuild / Makefile + .config`、静态 `CMakeLists.txt`、GCC `Makefile`、Keil `.uvprojx/.uvproj`、IAR `.eww/.ewp`、EIDE `eide.yml`、`c_cpp_properties.json`；对于无任何工程文件的**纯裸源码目录**，通过 `#include` 路径后缀反向寻路自动推导精确 `-I` 目录集。
-   - **四级作用域符号链接器**：严格隔离 `.c` 翻译单元内的 `static` 私有函数与变量，结合 `#include` 声明契约、模块目录亲和度与 `__weak` 强弱符号覆盖规则消歧；跨平台多候选实现自动折叠为 `[可切换实现组]`。
-   - **双擎语义融合**：既可零配置独立高精度运行，也可一键在缓存目录合成虚拟 `compile_commands.json` 或直接零成本借用 VS Code 已激活的 `clangd / cpptools` LSP Call Hierarchy。
+### 2. 独立「函数逻辑透视 (Function X-Ray)」
+点击任意函数卡片右上角的 **`透视`** 按钮（或顶部栏「逻辑透视」），在右侧打开独立抽屉（不改变现有调用链层级），毫秒级看懂单个复杂函数的内部逻辑：
+- **执行流程图 / 状态流转图（自适应）**：
+  - **状态机函数**（如 `switch (ctx->machine)`）：自动提取前置门控、绘制交互式 **FSM 状态流转图**（带连线转移条件标签、双向边错开、右侧独立 `ERROR` 异常汇流总线与跨 `goto` 标签状态解析）；
+  - **普通无 `switch` 函数**：自动识别 `while(1)` 主循环调度、多级早退守卫流水线（红标签侧挂不打断主干）、顺序步骤与 `for` 循环块。
+- **逻辑骨架**：将数百行长函数压缩为粗粒度阶段大纲，支持开关**核心变量名**与**源码关键注释**，点击任意条目直跳源码行。
+- **核心变量与出口**：自动过滤临时噪声变量，提炼驱动逻辑的核心读写变量画像以及所有 `return` / `goto` 统一出口。
 
-3. **🧩 嵌入式 + Linux 内核驱动 + 通用 C/C++ 隐式回调全连通**
-   - **驱动操作表 / 虚表 (`OPS_TABLE`)**：支持 C99 指定初始化（如 Linux `file_operations`、`platform_driver`、`i2c_driver`、`usb_driver`）与运行时字段赋值（`dev->ops->read = ...`）及 C++ `virtual / override` 多态方法。
-   - **多跳异步回调传播 (`ASYNC_CALLBACK`)**：4 级槽位不动点求解器，覆盖多层包装注册（`A -> B -> slot`）、配置结构体拷贝，以及 Linux 内核与 RTOS 异步原语（`request_irq`、`request_threaded_irq`、`INIT_WORK`、`INIT_DELAYED_WORK`、`timer_setup`、`tasklet_init`、`kthread_run`、`xTaskCreate`、`rt_thread_create` 等）。
-   - **弱符号钩子 (`WEAK_OVERRIDE`)**：自动关联 `__weak` / `__attribute__((weak))` 默认实现与用户强符号重写。
+### 3. 实时双向蝴蝶图（`Alt+R`）
+- 光标停留在 C/C++ 函数定义、调用行或结构体函数指针成员上，右侧分屏（或底部面板）`< 5ms` 实时展示上游 `Called By / Ops Bound / Triggered By` 与下游 `Calls / Dispatches To`。
+- 支持 **`Alt+L` 锁定焦点**、前进/后退历史栈、函数头 `CodeLens` 摘要，以及按需借用 VS Code 已激活的 `clangd` / `cpptools` LSP 补全调用边。
 
-4. **🧭 全景架构、最坏栈深 (WCS) 与代码移植工作台（一键升维）**
-   - **四大全景视图切换**：① 业务生命周期故事导览（含跨上下文全局变量读写接力追踪）⇄ ② 无界自由调用画布（内嵌精简代码切片）⇄ ③ **领域自适应四层架构泳道**（自动适配 MCU / Linux Kernel / 通用库分层并支持拖拽微调）⇄ ④ 跨层时序生命线。
-   - **真实 AST 堆栈体检 & `.su` 自动校准**：基于头文件 `struct / union / typedef / #define` 真实字节递归推导局部栈帧，支持裸机 MSP（解析 `.s/.ld/.sct/.icf`）、RTOS PSP 与 Linux 内核栈（`>= 1024B` 帧预警）水位评估、🔥 最坏栈深路径热力图、递归环检测及构建目录 `.su` 文件自动扫描校准。
-   - **一键抠出移植包 & 编辑器原生联动**：在 VS Code 新编辑器 Tab 直接生成可编译的 `port_<feature>_adapter.c` 适配层骨架、物理导出含级联 `#include` 头文件的纯净移植目录、一键复制免 API Key 的 AI 深度分析 Prompt；完全使用 VS Code 原生编辑器阅读编辑代码（附带函数头 `CodeLens` 回调溯源与栈帧提示）。
-
-5. **🪶 极低 CPU 与毫秒级增量响应**
-   - 由 Rust 常驻守护进程 `flowsightd`（JSON-RPC 2.0 over `stdio`）驱动，`rayon` 限流并行 + `blake3` 文件哈希 + `bincode` 持久化增量缓存（存储于 VS Code `storageUri`，零仓库污染）。二次打开大工程 `< 50ms` 秒开，保存单个文件 `< 5ms` 增量局部更新，空闲时 CPU 占用为 `0%`。
+### 4. 免编译多工程感知与高精度静态分析
+- 原生支持 `compile_commands.json`、Keil `.uvprojx`/`.uvproj`、IAR `.eww`/`.ewp`、GCC `Makefile`、Linux `Kbuild + .config`、EIDE `eide.yml`、静态 `CMakeLists.txt`、`c_cpp_properties.json` 及纯裸源码目录 `#include` 反向路径推导。
+- 内置预处理条件分支裁剪（支持实参内嵌 `#ifdef` 保留行号与 `#undef`）+ `tree-sitter-c/cpp` 容错 AST 解析 + 4 级槽位不动点多跳异步回调缝合 + `blake3` / `bincode` 磁盘增量缓存。
 
 ---
 
-## 二、 仓库目录结构蓝图
+## 二、 整体架构
+
+```mermaid
+flowchart LR
+    subgraph VSC["VS Code Extension Host (extension/)"]
+        EXT["extension.ts / entryTreeView.ts"]
+        CF["cursorFollower.ts\n(Webview 双向消息桥 + LSP 增强)"]
+        DC["daemonClient.ts\n(JSON-RPC 2.0 over stdio)"]
+        ED["editorDecorations.ts\n(CodeLens / 跳转高亮)"]
+    end
+
+    subgraph WEB["React + React Flow Webview (webview-ui/)"]
+        APP["App.tsx + useChainStore.ts"]
+        BF["LiveButterflyView\n(光标跟随实时蝴蝶图)"]
+        ST["StudioView\n(功能导览 / 无界画布 / 四层泳道 / 时序图)"]
+        XR["FunctionXRayDrawer\n(独立函数逻辑透视: FSM / 步骤流 / 骨架 / 变量)"]
+    end
+
+    subgraph RUST["Rust 常驻守护进程 (crates/)"]
+        RPC["flowsightd\n(rpc_handlers.rs)"]
+        DB["project_db.rs + cache_store.rs\n(免编译工程发现 + blake3 增量缓存)"]
+        AST["preprocessor.rs + ast_parser.rs\n(宏分支裁剪 + tree-sitter-c/cpp)"]
+        GRAPH["symbol_graph.rs + callback_solver.rs\n(四级作用域链接 + 异步回调缝合)"]
+        PORT["stack_porting.rs\n(WCS 栈深 + 移植边界闭包)"]
+        XRAY["function_xray.rs\n(按需单函数 FSM / 骨架 / 变量透视)"]
+    end
+
+    WEB <-->|"postMessage"| CF
+    CF <--> DC
+    EXT --> DC
+    DC <-->|"JSON-RPC 2.0"| RPC
+    RPC --> DB
+    RPC --> AST
+    RPC --> GRAPH
+    RPC --> PORT
+    RPC --> XRAY
+```
+
+---
+
+## 三、 目录结构
 
 ```text
-FlowSight/
-├── README.md                         # 项目总览与特性说明（本文档）
-├── ARCHITECTURE.md                   # 核心技术架构、算法细节与 JSON-RPC 协议规范
-├── IMPLEMENTATION_PLAN.md            # 分阶段开发任务拆解、红线约束与真实验收矩阵
-├── AGENTS.md                         # AI Coding Agent 执行守则与上下文入口
-├── Cargo.toml                        # Rust Workspace 根配置 (flowsight-core + flowsightd)
-├── package.json                      # 根构建编排脚本 (Rust 编译 + Webview 构建 + VSIX 打包)
+ChainAnalysis-Plugins/
 ├── crates/
-│   ├── flowsight-core/               # Rust 核心静态分析与增量缓存库（纯逻辑，高覆盖单测）
-│   └── flowsightd/                   # Rust 常驻守护进程二进制 (JSON-RPC 2.0 over stdio)
-├── extension/                        # VS Code 插件宿主 (TypeScript，管理守护进程/光标跟随/编辑器联动/LSP协同)
-├── webview-ui/                       # React + TypeScript + Vite + @xyflow/react 双形态可视化前端
-└── scripts/                          # 跨平台构建、集成基准测试与 .vsix 打包脚本
+│   ├── flowsight-core/          # Rust 核心静态分析库
+│   │   └── src/
+│   │       ├── project_db.rs    # 多格式免编译工程发现 & #include 反向寻路
+│   │       ├── preprocessor.rs  # 条件宏裁剪 & 实参内嵌 #ifdef 安全剥离
+│   │       ├── ast_parser.rs    # tree-sitter-c/cpp 并行 AST 解析
+│   │       ├── callback_solver.rs # 函数指针表 / 异步回调不动点求解
+│   │       ├── symbol_graph.rs  # 四级作用域符号图 & 蝴蝶切片
+│   │       ├── stack_porting.rs # WCS 栈深计算、.su 校准与移植闭包生成
+│   │       ├── function_xray.rs # 单函数逻辑透视 (FSM / 步骤流 / 骨架 / 核心变量)
+│   │       ├── cache_store.rs   # blake3 + bincode 增量缓存
+│   │       └── engine.rs        # WorkspaceEngine 调度与增量单文件重解析
+│   └── flowsightd/              # JSON-RPC 2.0 over stdio 常驻守护进程
+├── extension/                   # VS Code 扩展宿主 (TypeScript)
+│   ├── package.json             # 命令、视图、配置项定义 (chainanalysis.*)
+│   └── src/                     # daemonClient / cursorFollower / entryTreeView / lspEnricher
+├── webview-ui/                  # React + Vite + React Flow 前端
+│   └── src/
+│       ├── chain/               # ChainAnalysis 核心组件 (Swimlane / SmartFunctionNode / StoryGuide / Sequence)
+│       └── components/
+│           ├── relation/        # LiveButterflyView (实时双向蝴蝶图)
+│           └── studio/          # StudioView & FunctionXRayDrawer (全景工作台 + 函数透视)
+└── scripts/                     # VSIX 构建与校验脚本
 ```
 
 ---
 
-## 三、 文档阅读顺序（面向开发者与执行模型）
+## 四、 本地构建与打包
 
-1. 先读 **[AGENTS.md](./AGENTS.md)**：了解工程铁律、禁止事项与开发工作流；
-2. 细读 **[ARCHITECTURE.md](./ARCHITECTURE.md)**：掌握 Rust 核心数据结构、`flowsightd` JSON-RPC 接口契约、四级符号消歧算法、Linux/MCU 回调规则与前端双视图状态机；
-3. 按 **[IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md)** 的 `Phase 1 ➔ Phase 5` 顺序逐步实现并通过每一阶段的真实仓库基准验收。
+### 环境依赖
+- Rust Toolchain (`cargo` >= 1.75)
+- Node.js (>= 18) & `npm`
+
+### Windows (PowerShell) 一键构建 VSIX
+```powershell
+# 1. 编译 Release 版 Rust 守护进程并放入扩展 bin 目录
+cargo build --release -p flowsightd
+New-Item -ItemType Directory -Force extension\bin\win32-x64 | Out-Null
+Copy-Item -Force target\release\flowsightd.exe extension\bin\win32-x64\flowsightd.exe
+
+# 2. 构建 Webview 前端 (输出到 extension/media)
+npm --prefix webview-ui install
+npm --prefix webview-ui run build
+
+# 3. 编译 VS Code 扩展并打包 .vsix
+npm --prefix extension install
+npm --prefix extension run compile
+Set-Location extension
+npx vsce package --target win32-x64 --no-dependencies --out ..\chain-analysis-0.8.0-win32-x64.vsix
+```
+
+### 运行单元测试
+```powershell
+cargo test -p flowsight-core --lib
+```
 
 ---
 
-## 四、 构建与发布（GitHub Actions）
+## 五、 常用快捷键与配置
 
-三个工作流分工明确：
+| 命令 | 快捷键 | 说明 |
+| :--- | :---: | :--- |
+| `ChainAnalysis: 切换实时调用关系图 (右侧分屏)` | `Alt+R` | 开启/关闭光标跟随实时双向蝴蝶图 |
+| `ChainAnalysis: 锁定 / 解锁焦点函数` | `Alt+L` | 锁定焦点以便跨文件自由阅读代码 |
+| `ChainAnalysis: 打开全景架构与移植工作台` | — | 打开功能导览 / 无界画布 / 四层泳道 / 时序生命线 |
+| `ChainAnalysis: 搜索任意函数并追踪双向调用链` | — | 全库搜索任意符号并展开调用与被调用链 |
+| `ChainAnalysis: 一键导出独立移植源码包` | — | 导出核心 `.c/.h` 闭包与 `port_adapter.c` |
 
-| 文件 | 触发 | 做什么 |
-| --- | --- | --- |
-| [`build.yml`](./.github/workflows/build.yml) | 被下面两个调用（`workflow_call`） | 测试 → 并行编译双引擎 → 组装通用 VSIX → 校验 → 上传 artifact |
-| [`ci.yml`](./.github/workflows/ci.yml) | push 任意分支、PR、手动 | 只跑 `build.yml`：编译打包 + 测试，**不发 Release、不上架** |
-| [`release.yml`](./.github/workflows/release.yml) | push tag `v*`、手动指定 tag | `build.yml` → 版本一致性硬校验 → GitHub Release → `vsce publish` 上架 Marketplace |
+## License
 
-**并行编译、单个产物**：`linux-x64` 与 `win32-x64` 各占一台 runner 并行编译 `flowsightd`，随后在一个 job 里把两套引擎一起打进 **同一个 VSIX**。该 VSIX 不声明 `TargetPlatform`，Windows 与 Linux 都能安装；运行时由扩展按 `process.platform` / `process.arch` 从 `extension/bin/<platform>-<arch>/` 选择对应引擎（见 `extension/src/daemonClient.ts`）。
-
-| 产物 | 说明 |
-| --- | --- |
-| `flowsight-<version>.vsix` | 内含 `extension/bin/linux-x64/flowsightd` + `extension/bin/win32-x64/flowsightd.exe` |
-| `flowsight-<version>.vsix.sha256` | 安装包 SHA-256 校验值 |
-
-### 发一个新版本（四步）
-
-```bash
-# 1. 改版本号（唯一版本源）
-npm --prefix extension version patch --no-git-tag-version   # 或手动编辑 extension/package.json
-
-# 2. 提交
-git add extension/package.json && git commit -m "chore(release): 0.1.2"
-
-# 3. 打 tag（tag 必须严格等于 v<package.json version>，否则流水线在 verify-version 直接失败）
-git tag -a v0.1.2 -m "FlowSight 0.1.2"
-
-# 4. 推送：先推分支（走 CI 验证），再推 tag（走发布）
-git push origin main && git push origin v0.1.2
-```
-
-`release.yml` 随后自动完成：校验 tag == `extension/package.json` 版本 → 上传 `flowsight-0.1.2.vsix` + sha256 到 Release → `vsce publish --skip-duplicate` 上架 Marketplace → 轮询 `vsce show` 确认版本已生效。
-
-### 上架所需的 secret
-
-仓库 Settings → Secrets and variables → Actions 添加 **`VSCE_PAT`**：
-
-- 在 <https://dev.azure.com> 生成 PAT，Scope 勾选 **Marketplace → Manage**（Organization 选 *All accessible organizations*）；
-- 该账号需对 Marketplace publisher **`FlowSight`** 有管理权限（扩展唯一标识为 `FlowSight.flowsight`）。
-
-未配置该 secret 时，`marketplace` job 会在发布前用明确报错中断，不会留下半发布状态。Release 已成功但 Marketplace 失败时，直接手动触发 `Release` 工作流并填入同一个 tag 即可重跑（`--skip-duplicate` 保证幂等）。
-
-### 预发布版本
-
-版本号带后缀即自动按预发布处理，例如 `0.2.0-beta.1` → tag `v0.2.0-beta.1`：GitHub Release 标记为 pre-release，Marketplace 用 `--pre-release` 发布（稳定版用户不会自动升级）。
-
-打包后 `scripts/verify-vsix.py` 会校验：两套引擎都在包内、没有混入其它平台目录、`vsixmanifest` 未声明 `TargetPlatform`，任一不满足即中断流水线。
-
-本地出包（只出当前主机平台的引擎，便于快速自测）：
-
-```bash
-bash scripts/build-vsix.sh                      # 自动推导平台
-VSIX_TARGET=linux-x64 bash scripts/build-vsix.sh
-```
-
-> 若要新增平台（如 `linux-arm64`），在 `build.yml` 的 `build-daemon.matrix.include` 加一行、在 `package` 的组装步骤里加一条 `cp`，并在 `scripts/verify-vsix.py` 的 `ENGINES` 里补上目录名即可。
+MIT
