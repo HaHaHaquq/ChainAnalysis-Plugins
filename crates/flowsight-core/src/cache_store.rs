@@ -1,0 +1,364 @@
+use crate::types::FileSymbolSummary;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const CACHE_FORMAT_VERSION: u32 = 2;
+const CACHE_FILENAME: &str = "index_v2.bin";
+const CACHE_TMP_FILENAME: &str = "index_v2.bin.tmp";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceCacheBlob {
+    pub version: u32,
+    pub defines_hash: [u8; 32],
+    pub files: HashMap<String, FileSymbolSummary>,
+}
+
+pub fn default_cache_dir(storage_dir: Option<&Path>, workspace_root: &Path) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(workspace_root.to_string_lossy().as_bytes());
+    let ws_hex = &hasher.finalize().to_hex()[..16];
+
+    if let Some(sd) = storage_dir {
+        sd.join("flowsight_cache").join(ws_hex)
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".cache").join("flowsight").join(ws_hex)
+    } else {
+        std::env::temp_dir().join("flowsight_cache").join(ws_hex)
+    }
+}
+
+pub fn file_mtime_and_size(path: &Path) -> (u128, u64) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (mtime_ns, meta.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+pub fn hash_defines(defines: &[(String, Option<String>)]) -> [u8; 32] {
+    let mut sorted = defines.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = blake3::Hasher::new();
+    for (k, v) in sorted {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        if let Some(val) = v {
+            h.update(val.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    *h.finalize().as_bytes()
+}
+
+pub fn load_cache(cache_dir: &Path, expected_defines_hash: [u8; 32]) -> HashMap<String, FileSymbolSummary> {
+    let cache_file = cache_dir.join(CACHE_FILENAME);
+    let Ok(bytes) = fs::read(&cache_file) else {
+        return HashMap::new();
+    };
+    let Ok(blob) = bincode::deserialize::<WorkspaceCacheBlob>(&bytes) else {
+        return HashMap::new();
+    };
+    if blob.version != CACHE_FORMAT_VERSION || blob.defines_hash != expected_defines_hash {
+        return HashMap::new();
+    }
+    blob.files
+}
+
+pub fn save_cache(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    files: &HashMap<String, FileSymbolSummary>,
+) -> Result<(), String> {
+    save_cache_merged(cache_dir, defines_hash, files)
+}
+
+/// Merge `updated_files` into any existing on-disk cache with matching `defines_hash`,
+/// preserving entries parsed under sibling Targets that share the same preprocessor defines.
+pub fn save_cache_merged(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    updated_files: &HashMap<String, FileSymbolSummary>,
+) -> Result<(), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
+    let mut merged = load_cache(cache_dir, defines_hash);
+    for (k, v) in updated_files {
+        merged.insert(k.clone(), v.clone());
+    }
+    write_cache_blob(cache_dir, defines_hash, merged)
+}
+
+fn write_cache_blob(
+    cache_dir: &Path,
+    defines_hash: [u8; 32],
+    files: HashMap<String, FileSymbolSummary>,
+) -> Result<(), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
+    let blob = WorkspaceCacheBlob {
+        version: CACHE_FORMAT_VERSION,
+        defines_hash,
+        files,
+    };
+    let encoded =
+        bincode::serialize(&blob).map_err(|e| format!("Failed to serialize cache: {}", e))?;
+    let cache_file = cache_dir.join(CACHE_FILENAME);
+    let tmp_file = cache_dir.join(CACHE_TMP_FILENAME);
+    fs::write(&tmp_file, encoded).map_err(|e| format!("Failed to write tmp cache: {}", e))?;
+    fs::rename(&tmp_file, &cache_file)
+        .map_err(|e| format!("Failed to commit cache file: {}", e))?;
+    Ok(())
+}
+
+struct PendingCacheState {
+    cache_dir: Option<PathBuf>,
+    defines_hash: [u8; 32],
+    dirty_files: HashMap<String, FileSymbolSummary>,
+    deadline: Option<Instant>,
+    flush_now: bool,
+    flush_generation: u64,
+    completed_generation: u64,
+    shutdown: bool,
+}
+
+/// Debounced background cache persistence worker so `did_change_file` never blocks
+/// editor responses on full-map cloning, bincode serialization, or disk I/O.
+pub struct AsyncCacheWriter {
+    inner: Arc<(Mutex<PendingCacheState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    debounce: Duration,
+}
+
+impl AsyncCacheWriter {
+    pub fn new(debounce: Duration) -> Self {
+        let inner = Arc::new((
+            Mutex::new(PendingCacheState {
+                cache_dir: None,
+                defines_hash: [0u8; 32],
+                dirty_files: HashMap::new(),
+                deadline: None,
+                flush_now: false,
+                flush_generation: 0,
+                completed_generation: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let bg = inner.clone();
+        let worker = thread::Builder::new()
+            .name("flowsight-cache-writer".to_string())
+            .spawn(move || Self::worker_loop(bg))
+            .ok();
+
+        Self {
+            inner,
+            worker,
+            debounce,
+        }
+    }
+
+    pub fn schedule_dirty(
+        &self,
+        cache_dir: &Path,
+        defines_hash: [u8; 32],
+        rel: String,
+        summary: FileSymbolSummary,
+    ) {
+        if self.worker.is_none() {
+            let mut single = HashMap::with_capacity(1);
+            single.insert(rel, summary);
+            let _ = save_cache_merged(cache_dir, defines_hash, &single);
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            if st.cache_dir.as_deref() != Some(cache_dir) || st.defines_hash != defines_hash {
+                st.cache_dir = Some(cache_dir.to_path_buf());
+                st.defines_hash = defines_hash;
+                st.dirty_files.clear();
+            }
+            st.dirty_files.insert(rel, summary);
+            st.deadline = Some(Instant::now() + self.debounce);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        if st.dirty_files.is_empty() && st.completed_generation >= st.flush_generation {
+            return;
+        }
+        st.flush_generation += 1;
+        let target_gen = st.flush_generation;
+        st.flush_now = true;
+        cvar.notify_all();
+        while st.completed_generation < target_gen && !st.shutdown {
+            match cvar.wait_timeout(st, Duration::from_secs(5)) {
+                Ok((guard, timeout_res)) => {
+                    st = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn worker_loop(inner: Arc<(Mutex<PendingCacheState>, Condvar)>) {
+        let (lock, cvar) = &*inner;
+        loop {
+            let job = {
+                let Ok(mut st) = lock.lock() else {
+                    return;
+                };
+                loop {
+                    if st.shutdown {
+                        if !st.dirty_files.is_empty() {
+                            break Some((
+                                st.cache_dir.clone(),
+                                st.defines_hash,
+                                std::mem::take(&mut st.dirty_files),
+                                st.flush_generation,
+                                true,
+                            ));
+                        }
+                        st.completed_generation = st.flush_generation;
+                        cvar.notify_all();
+                        return;
+                    }
+                    if st.dirty_files.is_empty() {
+                        if st.flush_now {
+                            st.flush_now = false;
+                            st.completed_generation = st.flush_generation;
+                            cvar.notify_all();
+                        }
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        continue;
+                    }
+                    if st.flush_now {
+                        st.flush_now = false;
+                        st.deadline = None;
+                        break Some((
+                            st.cache_dir.clone(),
+                            st.defines_hash,
+                            std::mem::take(&mut st.dirty_files),
+                            st.flush_generation,
+                            false,
+                        ));
+                    }
+                    if let Some(dl) = st.deadline {
+                        let now = Instant::now();
+                        if now >= dl {
+                            st.deadline = None;
+                            break Some((
+                                st.cache_dir.clone(),
+                                st.defines_hash,
+                                std::mem::take(&mut st.dirty_files),
+                                st.flush_generation,
+                                false,
+                            ));
+                        }
+                        let wait_dur = dl.saturating_duration_since(now);
+                        st = match cvar.wait_timeout(st, wait_dur) {
+                            Ok((g, _)) => g,
+                            Err(_) => return,
+                        };
+                    } else {
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                }
+            };
+
+            if let Some((Some(dir), def_hash, dirty, gen, exiting)) = job {
+                let _ = save_cache_merged(&dir, def_hash, &dirty);
+                if let Ok(mut st) = lock.lock() {
+                    if st.completed_generation < gen {
+                        st.completed_generation = gen;
+                    }
+                    cvar.notify_all();
+                }
+                if exiting {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AsyncCacheWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.inner;
+            if let Ok(mut st) = lock.lock() {
+                st.shutdown = true;
+                st.flush_now = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast_parser::parse_file_summary;
+
+    #[test]
+    fn test_incremental_cache_roundtrip_and_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let code = "int foo(int x) { return x + 1; }\n";
+        let hash = blake3_bytes(code.as_bytes());
+        let sum = parse_file_summary(
+            "foo.c",
+            Path::new("/tmp/foo.c"),
+            code,
+            12345,
+            code.len() as u64,
+            hash,
+            &HashMap::new(),
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let mut map = HashMap::new();
+        map.insert("foo.c".to_string(), sum);
+        let def_hash = hash_defines(&[]);
+        save_cache(&cache_dir, def_hash, &map).unwrap();
+
+        let loaded = load_cache(&cache_dir, def_hash);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("foo.c").unwrap().content_hash, hash);
+    }
+}

@@ -1,0 +1,268 @@
+# 发布流水线：**只有 tag 推送才会走到这里**。
+#
+#   1. 复用 build.yml 编译 + 测试 + 打包通用 VSIX（Linux + Windows 一个包）
+#   2. 硬校验 tag 与 extension/package.json 版本一致
+#   3. 上传 VSIX + sha256 到 GitHub Release
+#   4. vsce publish 上架 VS Code Marketplace
+#
+# 触发：
+#   * push tag v*        正式发布（v0.2.0-beta.1 这类带后缀的自动标为预发布）
+#   * workflow_dispatch  重跑：填一个已存在的 tag（例如上次 Marketplace 因 PAT 未配而失败），
+#                        勾选 skip_marketplace 则只发 Release、不上架
+#
+# 需要的仓库 secret：VSCE_PAT
+#   Azure DevOps PAT，Scope 勾选 Marketplace → Manage（All accessible organizations），
+#   且该账号对 Marketplace publisher「FlowSight」有权限。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag（如 v0.1.1）；留空则使用当前选中的 ref"
+        required: false
+        default: ""
+        type: string
+      skip_marketplace:
+        description: "只发 GitHub Release，不上架 Marketplace"
+        required: false
+        default: false
+        type: boolean
+
+# 同一个 tag 的发布串行执行，避免两个 run 同时写 Release / Marketplace
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 先把「要发布的 tag」定下来并做格式校验，后续 job 统一引用
+  # ---------------------------------------------------------------------------
+  gate:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve & validate tag
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::非法 tag '$TAG'：期望 vX.Y.Z 或 vX.Y.Z-beta.N"
+            echo "::error::手动触发时请在 tag 输入框填写已存在的 tag，例如 v0.1.1"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release tag: $TAG"
+
+  # ---------------------------------------------------------------------------
+  # 编译 + 测试 + 打包（与 CI 完全同一条链路）
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build
+    needs: [gate]
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.gate.outputs.tag }}
+
+  # ---------------------------------------------------------------------------
+  # 版本一致性硬校验：tag 必须等于 v<extension/package.json version>
+  # ---------------------------------------------------------------------------
+  verify-version:
+    name: Verify tag matches package.json
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check version
+        shell: bash
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG 与 extension/package.json 的版本 $VERSION 不一致"
+            echo "::error::请先把 extension/package.json 的 version 改成 ${TAG#v} 并提交，再重新打 tag"
+            exit 1
+          fi
+          echo "版本一致：$TAG (v$VERSION)"
+
+  # ---------------------------------------------------------------------------
+  # 1) 上传到 GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: [gate, build, verify-version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: flowsight-vsix
+          path: dist
+
+      - name: Inspect assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist
+          COUNT="$(ls dist/*.vsix 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::expected exactly 1 universal VSIX, got $COUNT"
+            exit 1
+          fi
+
+      # 用 gh 显式创建/更新：softprops/action-gh-release 在非 tag 触发（手动重跑）时会拿
+      # github.ref（refs/heads/main）去反查 Release 而失败，这里不依赖它的 ref 推断。
+      - name: Create / update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "更新已有 Release：$TAG"
+            gh release upload "$TAG" dist/*.vsix dist/*.sha256 --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --title "FlowSight $TAG" --prerelease
+            else
+              gh release edit "$TAG" --title "FlowSight $TAG" --prerelease=false
+            fi
+          else
+            echo "创建 Release：$TAG"
+            FLAGS=()
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/*.vsix dist/*.sha256 \
+              --title "FlowSight $TAG" \
+              --generate-notes \
+              "${FLAGS[@]}"
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,assets \
+            --jq '{tag:.tagName, prerelease:.isPrerelease, assets:[.assets[].name]}'
+
+      - name: Release summary
+        shell: bash
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          {
+            echo "### GitHub Release \`$TAG\`"
+            echo ""
+            echo "- 版本：\`$VERSION\`"
+            echo "- 预发布：\`$PRERELEASE\`"
+            echo ""
+            echo "| 资产 | 大小 |"
+            echo "| --- | --- |"
+            for f in dist/*; do
+              [ -f "$f" ] || continue
+              echo "| \`$(basename "$f")\` | $(wc -c < "$f" | tr -d ' ') bytes |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2) 上架 VS Code Marketplace（Release 成功后才执行）
+  # ---------------------------------------------------------------------------
+  marketplace:
+    name: Publish to VS Code Marketplace
+    needs: [gate, build, release]
+    if: ${{ inputs.skip_marketplace != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: flowsight-vsix
+          path: dist
+
+      - name: Install vsce (pinned by package-lock)
+        shell: bash
+        run: npm --prefix extension ci --ignore-scripts
+
+      - name: Publish to Marketplace
+        shell: bash
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          VSIX_FILE: dist/${{ needs.build.outputs.vsix_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "::error::缺少 VSCE_PAT secret，无法上架 Marketplace"
+            echo "::error::仓库 Settings → Secrets and variables → Actions → New repository secret"
+            echo "::error::VSCE_PAT = Azure DevOps PAT（Scope: Marketplace → Manage，All accessible organizations）"
+            exit 1
+          fi
+          FLAGS=(--skip-duplicate)
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--pre-release)
+          fi
+          (cd extension && npx vsce publish \
+              --packagePath "../$VSIX_FILE" \
+              --pat "$VSCE_PAT" \
+              "${FLAGS[@]}")
+
+      - name: Smoke check on Marketplace
+        shell: bash
+        env:
+          EXT_ID: ${{ needs.build.outputs.extension_id }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Marketplace 有 CDN 延迟，最多轮询 5 次（约 1 分钟）；失败只告警，不回滚已完成的发布
+          for i in $(seq 1 5); do
+            OUT="$( (cd extension && npx vsce show "$EXT_ID" --json) 2>/dev/null || true )"
+            if [ -n "$OUT" ] && printf '%s' "$OUT" | grep -q "\"$VERSION\""; then
+              echo "Marketplace 已显示 $EXT_ID@$VERSION"
+              exit 0
+            fi
+            echo "第 $i 次未回显 $VERSION，15s 后重试..."
+            sleep 15
+          done
+          echo "::warning::Marketplace 尚未回显 $EXT_ID@$VERSION（CDN 延迟，请稍后在网页确认）"
+
+      - name: Marketplace summary
+        shell: bash
+        env:
+          EXT_ID: ${{ needs.build.outputs.extension_id }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          {
+            echo "### VS Code Marketplace"
+            echo ""
+            echo "- 扩展：\`$EXT_ID\`"
+            echo "- 版本：\`$VERSION\`（预发布：\`$PRERELEASE\`）"
+            echo "- 页面：https://marketplace.visualstudio.com/items?itemName=$EXT_ID"
+          } >> "$GITHUB_STEP_SUMMARY"

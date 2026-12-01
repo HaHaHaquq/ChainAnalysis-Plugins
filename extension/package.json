@@ -1,0 +1,211 @@
+{
+  "name": "chain-analysis",
+  "displayName": "ChainAnalysis — 嵌入式 C/C++ 调用链、回调与移植工作台",
+  "description": "Zero-build C/C++ live call graph, multi-hop async callback stitching, worst-case stack (WCS) analysis, and porting boundary extractor for VS Code.",
+  "version": "0.8.0",
+  "publisher": "ChainAnalysis",
+  "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0e131a",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HaHaHaquq/CodeChainAnalysis.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "C",
+    "C++",
+    "Embedded",
+    "Linux Kernel",
+    "Call Graph",
+    "Source Insight",
+    "Stack Usage"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "workspaceContains:**/*.c",
+    "workspaceContains:**/*.cpp",
+    "workspaceContains:**/*.uvprojx",
+    "workspaceContains:**/Kbuild",
+    "onView:chainanalysis.entriesView",
+    "onView:chainanalysis.bottomRelationView"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "chainanalysis",
+          "title": "ChainAnalysis",
+          "icon": "resources/chainanalysis-icon.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "chainanalysis-panel",
+          "title": "ChainAnalysis 调用链",
+          "icon": "resources/chainanalysis-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "chainanalysis": [
+        {
+          "id": "chainanalysis.entriesView",
+          "name": "功能入口与构建目标"
+        }
+      ],
+      "chainanalysis-panel": [
+        {
+          "type": "webview",
+          "id": "chainanalysis.bottomRelationView",
+          "name": "实时调用关系图"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "chainanalysis.toggleLiveRelation",
+        "title": "ChainAnalysis: 切换实时调用关系图 (右侧分屏)",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "chainanalysis.dockBottom",
+        "title": "ChainAnalysis: 将调用关系图停靠到底部面板"
+      },
+      {
+        "command": "chainanalysis.openStudio",
+        "title": "ChainAnalysis: 打开全景架构与移植工作台",
+        "icon": "$(project)"
+      },
+      {
+        "command": "chainanalysis.toggleLock",
+        "title": "ChainAnalysis: 锁定 / 解锁焦点函数",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "chainanalysis.searchSymbol",
+        "title": "ChainAnalysis: 搜索任意函数并追踪双向调用链",
+        "icon": "$(search)"
+      },
+      {
+        "command": "chainanalysis.switchTarget",
+        "title": "ChainAnalysis: 切换工程构建目标 (Target)"
+      },
+      {
+        "command": "chainanalysis.synthesizeCdb",
+        "title": "ChainAnalysis: 免编译生成虚拟 compile_commands.json"
+      },
+      {
+        "command": "chainanalysis.reindex",
+        "title": "ChainAnalysis: 重新索引当前工程",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "chainanalysis.openSymbolInGraph",
+        "title": "ChainAnalysis: 在关系图中打开此符号"
+      },
+      {
+        "command": "chainanalysis.exportPortingBundle",
+        "title": "ChainAnalysis: 一键导出独立移植源码包"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "chainanalysis.toggleLiveRelation",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "chainanalysis.searchSymbol",
+          "when": "view == chainanalysis.entriesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "chainanalysis.reindex",
+          "when": "view == chainanalysis.entriesView",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "chainanalysis.toggleLiveRelation",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        },
+        {
+          "command": "chainanalysis.openStudio",
+          "when": "editorLangId == c || editorLangId == cpp",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "chainanalysis.toggleLiveRelation",
+        "key": "alt+r",
+        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+      },
+      {
+        "command": "chainanalysis.toggleLock",
+        "key": "alt+l",
+        "when": "editorTextFocus && (editorLangId == c || editorLangId == cpp)"
+      }
+    ],
+    "configuration": {
+      "title": "ChainAnalysis",
+      "properties": {
+        "chainanalysis.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show ChainAnalysis call count, callback provenance, and stack frame CodeLens above C/C++ functions."
+        },
+        "chainanalysis.enableLspEnrichment": {
+          "type": "boolean",
+          "default": true,
+          "description": "Merge active clangd / C++ LSP CallHierarchy results into ChainAnalysis graphs when available."
+        },
+        "chainanalysis.followCursorDebounceMs": {
+          "type": "number",
+          "default": 120,
+          "minimum": 40,
+          "maximum": 1000,
+          "description": "Debounce interval (ms) for Source Insight-style cursor-following relation updates."
+        },
+        "chainanalysis.defaultDockMode": {
+          "type": "string",
+          "enum": [
+            "beside",
+            "bottom"
+          ],
+          "default": "beside",
+          "description": "Default location for the live relation graph: right-side split editor or bottom panel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.0"
+  }
+}

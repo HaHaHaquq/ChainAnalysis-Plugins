@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flowsight-core",
+    "crates/flowsightd",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
