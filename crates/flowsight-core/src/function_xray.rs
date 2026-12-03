@@ -44,7 +44,6 @@ struct GotoLabelInfo {
     line_end: usize,
     vars_write: Vec<(String, String)>, // (lhs, rhs)
     calls: Vec<String>,
-    goto_targets: Vec<String>,
     comments: Vec<String>,
     summary: String,
 }
@@ -726,7 +725,6 @@ fn extract_goto_labels(
                 line_end,
                 vars_write,
                 calls,
-                goto_targets,
                 comments: lbl_comments,
                 summary,
             });
@@ -2071,97 +2069,122 @@ fn build_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::fs;
 
     #[test]
-    fn test_real_iap_single_functions_xray() {
-        let iap_mgr = PathBuf::from(
-            r"D:\13_JBYWorkSpace\Mh-Sdk\mcu\MH20xx\MH2030B\software\SDK\ModuleDemo\IAP\IAP_SINGLE\SYSTEM\iap_manager\iap_manager.c",
-        );
-        if !iap_mgr.exists() {
-            return;
-        }
+    fn test_function_xray_fsm_loop_and_guard_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("demo.c");
+        let code = r#"
+typedef enum {
+    ST_IDLE = 0,
+    ST_WAIT_INFO,
+    ST_ERASE,
+    ST_WRITE,
+    ST_ERROR
+} state_t;
+
+typedef struct {
+    state_t machine;
+    int ready;
+    int err;
+} ctx_t;
+
+void iap_fsm_loop(ctx_t *ctx) {
+    if (!ctx) return;
+    switch (ctx->machine) {
+        case ST_IDLE:
+            if (ctx->ready) {
+                ctx->machine = ST_WAIT_INFO;
+            }
+            break;
+        case ST_WAIT_INFO:
+            if (ctx->err) goto GC;
+            ctx->machine = ST_ERASE;
+            break;
+        case ST_ERASE:
+            if (ctx->err) goto GC;
+            ctx->machine = ST_WRITE;
+            break;
+        case ST_WRITE:
+            ctx->machine = ST_IDLE;
+            break;
+        case ST_ERROR:
+            ctx->err = 0;
+            ctx->machine = ST_IDLE;
+            break;
+    }
+    return;
+GC:
+    ctx->machine = ST_ERROR;
+}
+
+void bl_loop(ctx_t *ctx) {
+    while (1) {
+        iap_fsm_loop(ctx);
+    }
+}
+
+int decode_pkt(const unsigned char *buf, int len) {
+    if (!buf) return -1;
+    if (len < 4) return -2;
+    if (buf[0] != 0xAA) return -3;
+    if (buf[1] != 0x55) return -4;
+    return len;
+}
+"#;
+        fs::write(&src_path, code).unwrap();
         let defines = HashMap::new();
-        let res = analyze_function_xray(
-            "sym:iap_loop",
-            "IAP_Manager_Machine_Loop",
-            "void IAP_Manager_Machine_Loop(IAP_Execution_Context_t *ctx)",
-            "SYSTEM/iap_manager/iap_manager.c",
-            &iap_mgr,
-            85,
-            451,
+
+        let fsm_res = analyze_function_xray(
+            "sym:iap_fsm_loop",
+            "iap_fsm_loop",
+            "void iap_fsm_loop(ctx_t *ctx)",
+            "demo.c",
+            &src_path,
+            16,
+            43,
             &defines,
             false,
         )
-        .expect("IAP_Manager_Machine_Loop xray should succeed");
-
-        assert_eq!(res.pattern, "FSM");
-        let fsm = res.fsm.expect("must detect FSM");
+        .expect("FSM xray should succeed");
+        assert_eq!(fsm_res.pattern, "FSM");
+        let fsm = fsm_res.fsm.expect("must detect FSM");
         assert_eq!(fsm.state_var, "ctx->machine");
-        assert!(fsm.states.len() >= 7, "expected >= 7 states, got {}", fsm.states.len());
+        assert!(fsm.states.len() >= 5);
         assert!(
-            fsm.transitions.iter().any(|t| t.to == "IAP_STATE_ERROR" && t.via_label.as_deref() == Some("GC")),
-            "must resolve goto GC -> IAP_STATE_ERROR"
+            fsm.transitions.iter().any(|t| t.to == "ST_ERROR" && t.via_label.as_deref() == Some("GC")),
+            "must resolve goto GC -> ST_ERROR"
         );
-        assert!(
-            fsm.transitions.iter().any(|t| t.from == "IAP_STATE_WAIT_IMAGE_INFO" && t.to == "IAP_STATE_ERASE"),
-            "must resolve WAIT_IMAGE_INFO -> ERASE"
-        );
-        assert!(!res.pre_gates.is_empty(), "must extract pre-switch gates");
-        assert!(!res.core_vars.is_empty());
+        assert!(!fsm_res.pre_gates.is_empty());
 
-        // Test non-switch normal functions: Jump2App & Bl_Update
-        let boot_ctrl = PathBuf::from(
-            r"D:\13_JBYWorkSpace\Mh-Sdk\mcu\MH20xx\MH2030B\software\SDK\ModuleDemo\IAP\IAP_SINGLE\SYSTEM\boot_ctrl\boot_ctrl.c",
-        );
-        let jump = analyze_function_xray(
-            "sym:jump",
-            "Jump2App",
-            "static IAP_Status_t Jump2App(void)",
-            "SYSTEM/boot_ctrl/boot_ctrl.c",
-            &boot_ctrl,
-            32,
-            75,
+        let loop_res = analyze_function_xray(
+            "sym:bl_loop",
+            "bl_loop",
+            "void bl_loop(ctx_t *ctx)",
+            "demo.c",
+            &src_path,
+            45,
+            49,
             &defines,
             false,
         )
-        .expect("Jump2App xray should succeed");
-        assert!(jump.fsm.is_none());
-        assert!(jump.steps.iter().any(|s| s.kind == "loop"));
-        assert!(jump.steps.iter().any(|s| !s.guards.is_empty()));
+        .expect("Loop xray should succeed");
+        assert_eq!(loop_res.pattern, "LOOP_DISPATCH");
 
-        let bl = analyze_function_xray(
-            "sym:bl_update",
-            "Bl_Update",
-            "static void Bl_Update(void)",
-            "SYSTEM/boot_ctrl/boot_ctrl.c",
-            &boot_ctrl,
-            77,
-            99,
+        let guard_res = analyze_function_xray(
+            "sym:decode_pkt",
+            "decode_pkt",
+            "int decode_pkt(const unsigned char *buf, int len)",
+            "demo.c",
+            &src_path,
+            51,
+            57,
             &defines,
             false,
         )
-        .expect("Bl_Update xray should succeed");
-        assert_eq!(bl.pattern, "LOOP_DISPATCH");
-        assert!(bl.steps.iter().any(|s| s.loop_cond.as_deref().unwrap_or("").contains("while (1)")));
-
-        // Test guard pipeline: IAP_Protocol_DecodeData
-        let proto = PathBuf::from(
-            r"D:\13_JBYWorkSpace\Mh-Sdk\mcu\MH20xx\MH2030B\software\SDK\ModuleDemo\IAP\IAP_SINGLE\SYSTEM\iap_protocol\iap_protocol.c",
-        );
-        let dec = analyze_function_xray(
-            "sym:decode_data",
-            "IAP_Protocol_DecodeData",
-            "static IAP_Status_t IAP_Protocol_DecodeData(...)",
-            "SYSTEM/iap_protocol/iap_protocol.c",
-            &proto,
-            53,
-            88,
-            &defines,
-            false,
-        )
-        .expect("IAP_Protocol_DecodeData xray should succeed");
-        assert_eq!(dec.pattern, "GUARD_PIPELINE");
-        assert!(dec.exits.len() >= 4);
+        .expect("Guard pipeline xray should succeed");
+        assert_eq!(guard_res.pattern, "GUARD_PIPELINE");
+        assert!(guard_res.exits.len() >= 4);
     }
 }

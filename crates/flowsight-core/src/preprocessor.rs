@@ -250,6 +250,21 @@ pub fn prune_inactive_branches(
             .map(|f| f.parent_active && !matches!(f.current, BranchState::Inactive))
             .unwrap_or(true);
 
+        // Ignore pseudo-directives inside multi-line `/* ... */` block comments!
+        if in_block_comment {
+            if parent_active {
+                update_paren_depth_safe(raw_line, &mut paren_depth, &mut in_block_comment);
+                out_lines.push(raw_line.to_string());
+            } else {
+                // Still advance block-comment close marker `*/` even inside inactive branch
+                let mut dummy_depth = paren_depth;
+                update_paren_depth_safe(raw_line, &mut dummy_depth, &mut in_block_comment);
+                pruned_lines += 1;
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+
         if let Some(rest) = strip_pp_directive(trimmed, "ifdef") {
             let ident = strip_inline_comment(rest).trim();
             let state = if !parent_active {
@@ -343,6 +358,10 @@ pub fn prune_inactive_branches(
                             top.taken_any = true;
                         }
                         Some(false) => top.current = BranchState::Inactive,
+                        None if paren_depth > 0 => {
+                            top.current = BranchState::Active;
+                            top.taken_any = true;
+                        }
                         None => top.current = BranchState::UnknownKeep,
                     }
                 }
@@ -712,5 +731,50 @@ typedef struct { int reg; } mh_reg_t;
         assert!(res.pruned_source.contains("mh2030b_regs.h"));
         assert!(!res.pruned_source.contains("mh2020_regs.h"));
         assert!(!res.pruned_source.contains("dead_after_undef.h"));
+    }
+
+    #[test]
+    fn test_block_comment_pseudo_directives_and_elif_in_parens() {
+        let src = "\
+/*
+#ifdef FAKE_IN_COMMENT
+#else
+*/
+void foo(void) {
+    call_fn(
+#if 0
+        0
+#elif UNKNOWN_IN_PARENS
+        1
+#else
+        2
+#endif
+    );
+}";
+        let defines = HashMap::new();
+        let res = prune_inactive_branches(src, &defines, false);
+        let lines: Vec<&str> = res.pruned_source.split('\n').collect();
+        assert_eq!(lines.len(), src.split('\n').collect::<Vec<_>>().len());
+        assert!(res.pruned_source.contains("void foo(void)"));
+        assert!(!res.pruned_source.contains("#elif UNKNOWN_IN_PARENS"));
+        assert!(res.pruned_source.contains("1"));
+        assert!(!res.pruned_source.contains("\n        2\n"));
+    }
+
+    #[test]
+    fn test_unknown_if_followed_by_known_elif_keeps_balanced_directives() {
+        let src = "\
+#if UNKNOWN_A
+int a = 1;
+#elif 1
+int a = 2;
+#endif
+int after = 3;";
+        let defines = HashMap::new();
+        let res = prune_inactive_branches(src, &defines, false);
+        assert!(res.pruned_source.contains("#if UNKNOWN_A"));
+        assert!(res.pruned_source.contains("#elif 1"));
+        assert!(res.pruned_source.contains("#endif"));
+        assert!(res.pruned_source.contains("int after = 3;"));
     }
 }
