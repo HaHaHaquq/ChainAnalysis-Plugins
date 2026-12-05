@@ -40,7 +40,8 @@ export function App() {
           .getState()
           .setFunctionXRayResult(
             (msg.payload as FunctionXRayResponse | null) ?? null,
-            typeof msg.error === "string" ? msg.error : null
+            typeof msg.error === "string" ? msg.error : null,
+            typeof msg.symbolId === "string" ? msg.symbolId : undefined
           );
       }
     };

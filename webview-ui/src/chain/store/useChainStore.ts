@@ -57,7 +57,11 @@ interface ChainWebviewStore {
   setNodeLayerOverride: (nodeId: string, layer: ArchLayer) => void;
   resetLayerOverrides: () => void;
   openFunctionXRay: (symbolId: string) => void;
-  setFunctionXRayResult: (data: FunctionXRayResponse | null, error: string | null) => void;
+  setFunctionXRayResult: (
+    data: FunctionXRayResponse | null,
+    error: string | null,
+    requestedSymbolId?: string
+  ) => void;
   closeFunctionXRay: () => void;
 }
 
@@ -190,11 +194,16 @@ export const useChainStore = create<ChainWebviewStore>((set, get) => ({
     postToHost({ type: "LOAD_FUNCTION_XRAY", symbolId });
   },
 
-  setFunctionXRayResult: (data, error) =>
-    set({
-      xrayData: data,
-      xrayLoading: false,
-      xrayError: error,
+  setFunctionXRayResult: (data, error, requestedSymbolId) =>
+    set((s) => {
+      if (!s.xraySymbolId) return s;
+      const respId = requestedSymbolId || data?.symbolId;
+      if (respId && respId !== s.xraySymbolId) return s;
+      return {
+        xrayData: data,
+        xrayLoading: false,
+        xrayError: error,
+      };
     }),
 
   closeFunctionXRay: () =>

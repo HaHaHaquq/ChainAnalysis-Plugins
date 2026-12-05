@@ -469,10 +469,11 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
       if (!symbolId) return;
       try {
         const xray = await this.daemon.request("studio/getFunctionXRay", { symbolId }, 4000);
-        this.postMessage({ type: "FUNCTION_XRAY_DATA", payload: xray, error: null });
+        this.postMessage({ type: "FUNCTION_XRAY_DATA", symbolId, payload: xray, error: null });
       } catch (err) {
         this.postMessage({
           type: "FUNCTION_XRAY_DATA",
+          symbolId,
           payload: null,
           error: err instanceof Error ? err.message : String(err),
         });
