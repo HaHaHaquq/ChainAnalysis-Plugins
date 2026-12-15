@@ -241,11 +241,12 @@ export const LiveButterflyView: React.FC<Props> = ({ state, lspHints }) => {
           )}
           <button
             type="button"
-            onClick={() => postToHost({ type: "SET_UI_MODE", mode: "STUDIO" })}
+            onClick={() => postToHost({ type: "SET_UI_MODE", mode: "STUDIO", openOverview: true })}
             className="flex items-center gap-1 rounded bg-[var(--fs-btn-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--fs-btn-fg)] hover:opacity-90"
+            title="查看工程模块总览与跨层交互链路"
           >
             <Compass className="h-3.5 w-3.5" />
-            升维全景/移植台
+            模块总览
           </button>
         </div>
       </div>

@@ -182,8 +182,58 @@ export interface HostStatePayload {
   matchedBy: string;
   butterfly: ButterflySliceResponse | null;
   studio: FeatureChainResponse | null;
+  overview: ArchitectureOverviewResponse | null;
+  focusedFlow: FocusedFlowResponse | null;
   readyInfo: IndexReadyPayload | null;
   isBottomDocked: boolean;
+}
+
+export interface ModuleFeatureDto {
+  symbolId: string;
+  name: string;
+  label: string;
+  file: string;
+  lineStart: number;
+}
+
+export interface ModuleNodeDto {
+  id: string;
+  label: string;
+  subtitle: string;
+  colorKey: string;
+  rank: number;
+  fileCount: number;
+  fnCount: number;
+  features: ModuleFeatureDto[];
+}
+
+export interface ModuleBridgeEdgeDto {
+  id: string;
+  sourceModuleId: string;
+  targetModuleId: string;
+  label: string;
+  callCount: number;
+  hasCallback: boolean;
+  hasTable: boolean;
+  bidirectional: boolean;
+}
+
+export interface ArchitectureOverviewResponse {
+  projectName: string;
+  modules: ModuleNodeDto[];
+  bridges: ModuleBridgeEdgeDto[];
+}
+
+export interface FocusedFlowResponse {
+  title: string;
+  kind: "FEATURE" | "BRIDGE" | string;
+  centerSymbolId: string | null;
+  sourceModuleId: string | null;
+  targetModuleId: string | null;
+  nodes: SymbolNodeDto[];
+  edges: RelationEdgeDto[];
+  expandableDownstream: Record<string, number>;
+  expandableUpstream: Record<string, number>;
 }
 
 export interface LspHintItem {

@@ -36,6 +36,10 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
   private studioLayerOverrides: Record<string, ArchLayer> = {};
   private studioSuText = "";
 
+  private architectureOverview: unknown = null;
+  private focusedFlow: unknown = null;
+  private flowReqSeq = 0;
+
   private readyInfo: IndexReadyPayload | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private disposables: vscode.Disposable[] = [];
@@ -54,6 +58,7 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
 
   public setReadyInfo(info: IndexReadyPayload): void {
     this.readyInfo = info;
+    void this.loadArchitectureOverview();
     this.postState();
     // Auto-resolve current active C/C++ editor when index finishes
     const active = vscode.window.activeTextEditor;
@@ -153,7 +158,13 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     }
     if (openStudioMode) {
       this.uiMode = "STUDIO";
-      await this.loadStudioChain(symbolId);
+      await this.loadArchitectureOverview();
+      await this.loadFocusedFlow({
+        kind: "FEATURE",
+        symbolId,
+        expandedIds: [],
+        includeIndirect: this.includeBindEdges,
+      });
     } else {
       this.uiMode = "LIVE_BUTTERFLY";
       await this.focusSymbol(symbolId, pushHistory);
@@ -165,12 +176,9 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
       await this.openSideSplit();
     }
     this.uiMode = "STUDIO";
-    const targetId = this.currentFocusId;
-    if (targetId) {
-      await this.loadStudioChain(targetId);
-    } else {
-      this.postState();
-    }
+    this.focusedFlow = null;
+    await this.loadArchitectureOverview();
+    this.postState();
   }
 
   public async exportCurrentPortingBundle(): Promise<void> {
@@ -310,6 +318,36 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     }
   }
 
+  private async loadArchitectureOverview(): Promise<void> {
+    try {
+      const overview = await this.daemon.request("overview/getArchitecture", {}, 5000);
+      this.architectureOverview = overview;
+      this.postMessage({ type: "OVERVIEW_DATA", payload: overview });
+    } catch {
+      // Daemon may still be initializing
+    }
+  }
+
+  private async loadFocusedFlow(params: {
+    kind: string;
+    symbolId?: string;
+    sourceModuleId?: string;
+    targetModuleId?: string;
+    expandedIds?: string[];
+    includeIndirect?: boolean;
+  }): Promise<void> {
+    const reqSeq = ++this.flowReqSeq;
+    try {
+      const flow = await this.daemon.request("overview/getFocusedFlow", params, 5000);
+      if (reqSeq !== this.flowReqSeq) return;
+      this.focusedFlow = flow;
+      this.postState();
+    } catch (err) {
+      if (reqSeq !== this.flowReqSeq) return;
+      vscode.window.showErrorMessage(`ChainAnalysis 展开功能链路失败: ${String(err)}`);
+    }
+  }
+
   private async loadStudioChain(rootSymbolId: string): Promise<void> {
     try {
       const chain = await this.daemon.request<FeatureChainResponse>(
@@ -395,11 +433,39 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
     if (type === "SET_UI_MODE") {
       const mode = msg.mode === "STUDIO" ? "STUDIO" : "LIVE_BUTTERFLY";
       this.uiMode = mode;
-      if (mode === "STUDIO" && this.currentFocusId) {
-        await this.loadStudioChain(this.currentFocusId);
-      } else {
-        this.postState();
+      if (mode === "STUDIO") {
+        if (!this.architectureOverview) {
+          await this.loadArchitectureOverview();
+        }
+        if (msg.openOverview) {
+          this.focusedFlow = null;
+        }
       }
+      this.postState();
+      return;
+    }
+    if (type === "LOAD_OVERVIEW") {
+      this.focusedFlow = null;
+      await this.loadArchitectureOverview();
+      this.postState();
+      return;
+    }
+    if (type === "LOAD_FOCUSED_FLOW") {
+      this.uiMode = "STUDIO";
+      await this.loadFocusedFlow({
+        kind: String(msg.kind || "FEATURE"),
+        symbolId: typeof msg.symbolId === "string" ? msg.symbolId : undefined,
+        sourceModuleId: typeof msg.sourceModuleId === "string" ? msg.sourceModuleId : undefined,
+        targetModuleId: typeof msg.targetModuleId === "string" ? msg.targetModuleId : undefined,
+        expandedIds: Array.isArray(msg.expandedIds) ? (msg.expandedIds as string[]) : [],
+        includeIndirect:
+          typeof msg.includeIndirect === "boolean" ? msg.includeIndirect : this.includeBindEdges,
+      });
+      return;
+    }
+    if (type === "CLEAR_FOCUSED_FLOW") {
+      this.focusedFlow = null;
+      this.postState();
       return;
     }
     if (type === "DOCK_LOCATION") {
@@ -495,6 +561,8 @@ export class RelationViewController implements vscode.WebviewViewProvider, vscod
         matchedBy: this.currentMatchedBy,
         butterfly: this.currentSlice,
         studio: this.studioChain,
+        overview: this.architectureOverview,
+        focusedFlow: this.focusedFlow,
         readyInfo: this.readyInfo,
         isBottomDocked: Boolean(this.bottomView && !this.sidePanel),
       },

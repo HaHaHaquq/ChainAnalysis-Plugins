@@ -274,6 +274,14 @@ pub struct StructInitFieldBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableInitBinding {
+    pub key_expr: Option<String>,
+    pub field: Option<String>,
+    pub target_fn: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalVarSummary {
     pub name: String,
     pub type_str: String,
@@ -284,6 +292,8 @@ pub struct GlobalVarSummary {
     pub rel_file: String,
     pub line: usize,
     pub struct_init_bindings: Vec<StructInitFieldBinding>,
+    #[serde(default)]
+    pub table_bindings: Vec<TableInitBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -837,4 +847,67 @@ pub struct FunctionXRayResponse {
     pub steps: Vec<XRayStepDto>,
     pub core_vars: Vec<XRayVarDto>,
     pub exits: Vec<XRayExitDto>,
+}
+
+// =========================
+// Lightweight L0 Architecture Overview & L1 Focused Flow
+// =========================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleFeatureDto {
+    pub symbol_id: String,
+    pub name: String,
+    pub label: String,
+    pub file: String,
+    pub line_start: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleNodeDto {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub color_key: String,
+    pub rank: usize,
+    pub file_count: usize,
+    pub fn_count: usize,
+    pub features: Vec<ModuleFeatureDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleBridgeEdgeDto {
+    pub id: String,
+    pub source_module_id: String,
+    pub target_module_id: String,
+    pub label: String,
+    pub call_count: usize,
+    pub has_callback: bool,
+    pub has_table: bool,
+    pub bidirectional: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchitectureOverviewResponse {
+    pub project_name: String,
+    pub modules: Vec<ModuleNodeDto>,
+    pub bridges: Vec<ModuleBridgeEdgeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedFlowResponse {
+    pub title: String,
+    /// "FEATURE" | "BRIDGE"
+    pub kind: String,
+    pub center_symbol_id: Option<String>,
+    pub source_module_id: Option<String>,
+    pub target_module_id: Option<String>,
+    pub nodes: Vec<SymbolNodeDto>,
+    pub edges: Vec<RelationEdgeDto>,
+    pub expandable_downstream: HashMap<String, usize>,
+    pub expandable_upstream: HashMap<String, usize>,
 }

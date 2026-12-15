@@ -21,6 +21,7 @@ pub struct CallbackBinding {
     pub origin_file: String,
     pub origin_line: usize,
     pub hop_chain: Vec<String>,
+    pub table_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,7 @@ where
                     origin_file: summary.rel_file.clone(),
                     origin_line: b.line,
                     hop_chain: vec![format!("{}.{}", g.name, b.field)],
+                    table_key: None,
                 };
                 if !g.base_type.is_empty() {
                     push_slot(
@@ -155,6 +157,41 @@ where
                         call_site_expr: Some(format!(".{} = {}", b.field, b.target_fn)),
                         conditions: Vec::new(),
                     });
+                }
+            }
+
+            // Positional struct-array tables & pure function-pointer array tables
+            for tb in &g.table_bindings {
+                let Some(target_id) = resolve_callee(&summary.rel_file, &tb.target_fn, None) else {
+                    continue;
+                };
+                let key_lbl = tb.key_expr.clone().unwrap_or_else(|| g.name.clone());
+                let binding = CallbackBinding {
+                    target_symbol_id: target_id,
+                    target_name: tb.target_fn.clone(),
+                    origin_file: summary.rel_file.clone(),
+                    origin_line: tb.line,
+                    hop_chain: vec![format!("{}[{}]", g.name, key_lbl)],
+                    table_key: Some(key_lbl),
+                };
+                push_slot(
+                    &mut slot_values,
+                    SlotKey::GlobalVar(g.name.clone()),
+                    binding.clone(),
+                );
+                if let Some(ref fld) = tb.field {
+                    push_slot(
+                        &mut slot_values,
+                        SlotKey::VarField(g.name.clone(), fld.clone()),
+                        binding.clone(),
+                    );
+                    if !g.base_type.is_empty() {
+                        push_slot(
+                            &mut slot_values,
+                            SlotKey::StructField(g.base_type.clone(), fld.clone()),
+                            binding,
+                        );
+                    }
                 }
             }
         }
@@ -201,6 +238,7 @@ where
                         origin_file: func.rel_file.clone(),
                         origin_line: call.line,
                         hop_chain: vec![func.name.clone(), call.callee.clone()],
+                        table_key: None,
                     };
                     push_param(&mut param_values, (callee_id, arg.index), binding);
 
@@ -238,6 +276,7 @@ where
                     origin_file: func.rel_file.clone(),
                     origin_line: sw.line,
                     hop_chain: vec![func.name.clone(), slot.display_label()],
+                    table_key: None,
                 };
                 push_slot(&mut slot_values, slot.clone(), binding);
             }
@@ -340,6 +379,7 @@ where
                                     origin_file: b.origin_file.clone(),
                                     origin_line: b.origin_line,
                                     hop_chain: next_chain,
+                                    table_key: b.table_key.clone(),
                                 },
                             ));
                         }
@@ -376,6 +416,7 @@ where
                                         origin_file: b.origin_file.clone(),
                                         origin_line: b.origin_line,
                                         hop_chain: next_chain,
+                                        table_key: b.table_key.clone(),
                                     },
                                 ));
                             }
@@ -418,6 +459,7 @@ where
                                     origin_file: b.origin_file.clone(),
                                     origin_line: b.origin_line,
                                     hop_chain: next_chain,
+                                    table_key: b.table_key.clone(),
                                 },
                             ));
                         }
@@ -463,10 +505,15 @@ where
             }
 
             for b in bindings {
-                let is_ops = ic.field.is_some();
-                let label = match &ic.field {
-                    Some(fld) => format!("{}->{}()", ic.receiver, fld),
-                    None => format!("{}()", ic.receiver),
+                let is_table = b.table_key.is_some();
+                let is_ops = ic.field.is_some() || is_table;
+                let label = if let Some(ref tk) = b.table_key {
+                    format!("表 [{}]", tk)
+                } else {
+                    match &ic.field {
+                        Some(fld) => format!("ops .{}", fld),
+                        None => format!("{}()", ic.receiver),
+                    }
                 };
                 let reg_trace = format!(
                     "{}:{} (经 {})",

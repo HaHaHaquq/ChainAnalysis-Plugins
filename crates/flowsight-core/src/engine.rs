@@ -4,6 +4,7 @@ use crate::cache_store::{
     save_cache_merged, AsyncCacheWriter,
 };
 use crate::function_xray::analyze_function_xray;
+use crate::overview::{build_architecture_overview, build_focused_flow};
 use crate::project_db::{
     discover_project_model, is_header_ext, is_source_ext, normalize_slash, read_text_auto,
     synthesize_compile_commands,
@@ -13,10 +14,11 @@ use crate::stack_porting::{
 };
 use crate::symbol_graph::SymbolGraph;
 use crate::types::{
-    ArchLayer, ButterflySliceResponse, CodeLensItemDto, CursorResolveResponse, FeatureChainResponse,
-    FeatureEntryDto, FileSymbolSummary, FunctionXRayResponse, IndexProgressPayload,
-    IndexReadyPayload, PortingBundleResponse, ProjectSourceKind, SymbolNodeDto,
-    WorkspaceInitSummary, WorkspaceProjectModel,
+    ArchLayer, ArchitectureOverviewResponse, ButterflySliceResponse, CodeLensItemDto,
+    CursorResolveResponse, FeatureChainResponse, FeatureEntryDto, FileSymbolSummary,
+    FocusedFlowResponse, FunctionXRayResponse, IndexProgressPayload, IndexReadyPayload,
+    PortingBundleResponse, ProjectSourceKind, SymbolNodeDto, WorkspaceInitSummary,
+    WorkspaceProjectModel,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -851,6 +853,30 @@ impl WorkspaceEngine {
             node.line_end,
             &defines_map,
             strict_macros,
+        )
+    }
+
+    pub fn get_architecture_overview(&self) -> ArchitectureOverviewResponse {
+        build_architecture_overview(&self.graph, &self.model)
+    }
+
+    pub fn get_focused_flow(
+        &self,
+        kind: &str,
+        symbol_id: Option<&str>,
+        source_module_id: Option<&str>,
+        target_module_id: Option<&str>,
+        expanded_ids: &[String],
+        include_indirect: bool,
+    ) -> Result<FocusedFlowResponse, String> {
+        build_focused_flow(
+            &self.graph,
+            kind,
+            symbol_id,
+            source_module_id,
+            target_module_id,
+            expanded_ids,
+            include_indirect,
         )
     }
 }

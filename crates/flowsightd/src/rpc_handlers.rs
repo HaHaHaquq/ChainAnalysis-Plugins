@@ -328,6 +328,53 @@ pub fn handle_request(
                 Err(e) => transport.send_error(id, -32001, &e),
             }
         }
+        "overview/getArchitecture" => {
+            let guard = state.lock().unwrap();
+            let Some(engine) = guard.engine.as_ref() else {
+                transport.send_error(id, -32000, "Workspace not initialized");
+                return;
+            };
+            let overview = engine.get_architecture_overview();
+            transport.send_response(id, serde_json::to_value(overview).unwrap_or(Value::Null));
+        }
+        "overview/getFocusedFlow" => {
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("FEATURE");
+            let symbol_id = params.get("symbolId").and_then(|v| v.as_str());
+            let source_module_id = params.get("sourceModuleId").and_then(|v| v.as_str());
+            let target_module_id = params.get("targetModuleId").and_then(|v| v.as_str());
+            let include_indirect = params
+                .get("includeIndirect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let expanded_ids: Vec<String> = params
+                .get("expandedIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let guard = state.lock().unwrap();
+            let Some(engine) = guard.engine.as_ref() else {
+                transport.send_error(id, -32000, "Workspace not initialized");
+                return;
+            };
+            match engine.get_focused_flow(
+                kind,
+                symbol_id,
+                source_module_id,
+                target_module_id,
+                &expanded_ids,
+                include_indirect,
+            ) {
+                Ok(flow) => transport.send_response(id, serde_json::to_value(flow).unwrap_or(Value::Null)),
+                Err(e) => transport.send_error(id, -32001, &e),
+            }
+        }
         "codelens/getFileSummary" => {
             let Some(file_path) = params.get("filePath").and_then(|v| v.as_str()) else {
                 transport.send_error(id, -32602, "Missing filePath");

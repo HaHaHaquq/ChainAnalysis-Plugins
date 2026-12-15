@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from "react";
 import "@xyflow/react/dist/style.css";
-import { FunctionXRayResponse, HostStatePayload, LspHintItem } from "./types";
+import {
+  ArchitectureOverviewResponse,
+  FunctionXRayResponse,
+  HostStatePayload,
+  LspHintItem,
+} from "./types";
 import { postToHost } from "./vscodeApi";
 import { useChainStore } from "./chain/store/useChainStore";
 import { LiveButterflyView } from "./components/relation/LiveButterflyView";
-import { StudioView } from "./components/studio/StudioView";
+import { LayeredFlowView } from "./components/flow/LayeredFlowView";
 
 const INITIAL_STATE: HostStatePayload = {
   uiMode: "LIVE_BUTTERFLY",
@@ -16,6 +21,8 @@ const INITIAL_STATE: HostStatePayload = {
   matchedBy: "",
   butterfly: null,
   studio: null,
+  overview: null,
+  focusedFlow: null,
   readyInfo: null,
   isBottomDocked: false,
 };
@@ -29,8 +36,17 @@ export function App() {
       const msg = ev.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "STATE_SYNC" && msg.payload) {
-        setState(msg.payload as HostStatePayload);
+        const incoming = msg.payload as HostStatePayload;
+        setState((prev) => ({
+          ...incoming,
+          overview: incoming.overview ?? prev.overview,
+        }));
         setLspHints([]);
+      } else if (msg.type === "OVERVIEW_DATA" && msg.payload) {
+        setState((prev) => ({
+          ...prev,
+          overview: msg.payload as ArchitectureOverviewResponse,
+        }));
       } else if (msg.type === "LSP_HINTS") {
         if (Array.isArray(msg.lspOutgoingHints)) {
           setLspHints(msg.lspOutgoingHints as LspHintItem[]);
@@ -51,7 +67,7 @@ export function App() {
   }, []);
 
   if (state.uiMode === "STUDIO") {
-    return <StudioView state={state} />;
+    return <LayeredFlowView state={state} />;
   }
 
   return <LiveButterflyView state={state} lspHints={lspHints} />;

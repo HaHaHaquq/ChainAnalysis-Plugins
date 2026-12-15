@@ -2,8 +2,8 @@ use crate::preprocessor::{eval_const_expr, prune_inactive_branches};
 use crate::types::{
     is_heap_api, AstCallArg, AstDirectCall, AstIndirectCall, AstLocalDecl, AstParam,
     AstParamForward, AstSlotCopy, AstSlotWrite, DeclRef, FileSymbolSummary, FuncSummary,
-    GlobalVarSummary, MacroCallInfo, SlotKey, StructInitFieldBinding, TypeDefSummary,
-    TypeFieldSummary, TypeKind,
+    GlobalVarSummary, MacroCallInfo, SlotKey, StructInitFieldBinding, TableInitBinding,
+    TypeDefSummary, TypeFieldSummary, TypeKind,
 };
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -769,9 +769,13 @@ fn parse_top_level_decl(
             }
 
             let mut bindings = Vec::new();
+            let mut table_bindings = Vec::new();
             if sub.kind() == "init_declarator" {
                 if let Some(val_node) = sub.child_by_field_name("value") {
                     extract_init_bindings(val_node, src, &mut bindings);
+                    if !dims.is_empty() || val_node.kind() == "initializer_list" {
+                        extract_table_bindings(val_node, src, !dims.is_empty(), &mut table_bindings);
+                    }
                 }
             }
 
@@ -789,6 +793,7 @@ fn parse_top_level_decl(
                 rel_file: rel_file.to_string(),
                 line,
                 struct_init_bindings: bindings,
+                table_bindings,
             });
         }
     }
@@ -830,6 +835,115 @@ fn extract_init_bindings(node: Node, src: &[u8], out: &mut Vec<StructInitFieldBi
     let mut c = node.walk();
     for ch in node.children(&mut c) {
         extract_init_bindings(ch, src, out);
+    }
+}
+
+fn is_likely_table_key_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with("0x") || t.starts_with("0X") || t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return true;
+    }
+    if t.starts_with('\'') || t.starts_with('"') {
+        return true;
+    }
+    let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
+    has_upper && !has_lower && t.len() >= 2
+}
+
+fn extract_table_bindings(
+    val_node: Node,
+    src: &[u8],
+    is_array: bool,
+    out: &mut Vec<TableInitBinding>,
+) {
+    if val_node.kind() != "initializer_list" || !is_array {
+        return;
+    }
+    let mut c = val_node.walk();
+    let mut idx = 0usize;
+    for elem in val_node.named_children(&mut c) {
+        if elem.kind() == "comment" {
+            continue;
+        }
+        let elem_line = elem.start_position().row + 1;
+        if elem.kind() == "initializer_list" {
+            let mut key_expr: Option<String> = None;
+            let mut fn_candidates: Vec<(Option<String>, String)> = Vec::new();
+            let mut rc = elem.walk();
+            for item in elem.named_children(&mut rc) {
+                if item.kind() == "comment" {
+                    continue;
+                }
+                if item.kind() == "initializer_pair" {
+                    let fld = item
+                        .child_by_field_name("designator")
+                        .map(|d| node_text(d, src).trim().trim_start_matches('.').trim().to_string());
+                    if let Some(v) = item.child_by_field_name("value") {
+                        let vtxt = node_text(v, src).trim();
+                        if key_expr.is_none() && is_likely_table_key_token(vtxt) {
+                            key_expr = Some(vtxt.to_string());
+                        } else if let Some(fn_id) = extract_fn_ident_from_expr(v, src) {
+                            if !is_likely_table_key_token(&fn_id) {
+                                fn_candidates.push((fld, fn_id));
+                            }
+                        }
+                    }
+                } else {
+                    let itxt = node_text(item, src).trim();
+                    if key_expr.is_none() && is_likely_table_key_token(itxt) {
+                        key_expr = Some(itxt.to_string());
+                    } else if let Some(fn_id) = extract_fn_ident_from_expr(item, src) {
+                        if !is_likely_table_key_token(&fn_id) {
+                            fn_candidates.push((None, fn_id));
+                        }
+                    }
+                }
+            }
+            let effective_key = key_expr.or_else(|| Some(format!("[{}]", idx)));
+            for (fld, fn_id) in fn_candidates {
+                out.push(TableInitBinding {
+                    key_expr: effective_key.clone(),
+                    field: fld,
+                    target_fn: fn_id,
+                    line: elem_line,
+                });
+            }
+        } else if elem.kind() == "initializer_pair" {
+            let key_expr = elem.child_by_field_name("designator").map(|d| {
+                node_text(d, src)
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string()
+            });
+            if let Some(v) = elem.child_by_field_name("value") {
+                if let Some(fn_id) = extract_fn_ident_from_expr(v, src) {
+                    if !is_likely_table_key_token(&fn_id) {
+                        out.push(TableInitBinding {
+                            key_expr: key_expr.filter(|k| !k.is_empty()).or_else(|| Some(format!("[{}]", idx))),
+                            field: None,
+                            target_fn: fn_id,
+                            line: elem_line,
+                        });
+                    }
+                }
+            }
+        } else if let Some(fn_id) = extract_fn_ident_from_expr(elem, src) {
+            if !is_likely_table_key_token(&fn_id) {
+                out.push(TableInitBinding {
+                    key_expr: Some(format!("[{}]", idx)),
+                    field: None,
+                    target_fn: fn_id,
+                    line: elem_line,
+                });
+            }
+        }
+        idx += 1;
     }
 }
 
@@ -1692,11 +1806,18 @@ impl<'a> BodyWalkCtx<'a> {
                     .unwrap_or_default();
                 if !field.is_empty() {
                     if let Some(arg) = expr.child_by_field_name("argument") {
+                        if let Some(cast_ty) = extract_cast_type_name(arg, self.src) {
+                            keys.push(SlotKey::StructField(cast_ty, field.clone()));
+                        }
+                        let is_subscript = arg.kind() == "subscript_expression";
                         if let Some(base_var) = extract_lhs_root_ident(arg, self.src) {
                             if let Some(ty) = self.resolve_var_type(&base_var) {
                                 keys.push(SlotKey::StructField(ty, field.clone()));
                             }
-                            keys.push(SlotKey::VarField(base_var, field.clone()));
+                            keys.push(SlotKey::VarField(base_var.clone(), field.clone()));
+                            if is_subscript {
+                                keys.push(SlotKey::GlobalVar(base_var));
+                            }
                         }
                     }
                     keys.push(SlotKey::FieldOnly(field));
@@ -1705,6 +1826,32 @@ impl<'a> BodyWalkCtx<'a> {
             _ => {}
         }
         keys
+    }
+}
+
+fn extract_cast_type_name(mut node: Node, src: &[u8]) -> Option<String> {
+    while node.kind() == "parenthesized_expression" {
+        let mut c = node.walk();
+        let inner = node
+            .named_children(&mut c)
+            .find(|ch| ch.kind() != "comment")?;
+        node = inner;
+    }
+    if node.kind() != "cast_expression" {
+        return None;
+    }
+    let td = node.child_by_field_name("type")?;
+    let raw = node_text(td, src);
+    let no_star = raw.replace('*', " ");
+    let cleaned = no_star
+        .split_whitespace()
+        .filter(|tok| !matches!(*tok, "const" | "volatile" | "struct" | "union" | "enum" | "restrict"))
+        .last()?
+        .trim();
+    if is_c_ident(cleaned) && !is_c_keyword(cleaned) {
+        Some(cleaned.to_string())
+    } else {
+        None
     }
 }
 
