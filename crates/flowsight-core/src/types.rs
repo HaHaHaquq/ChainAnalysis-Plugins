@@ -107,10 +107,36 @@ pub enum EntryCategory {
     ExportApi,
 }
 
+/// One actual compiler invocation. The target-level union is for display only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompileContext {
+    pub target: String,
+    pub source: PathBuf,
+    pub directory: PathBuf,
+    pub quote_dirs: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub system_dirs: Vec<PathBuf>,
+    pub defines: Vec<(String, Option<String>)>,
+    pub undefines: Vec<String>,
+    pub forced_includes: Vec<String>,
+    pub language: Option<String>,
+    pub toolchain_target: Option<String>,
+    pub arguments: Vec<String>,
+}
+
+impl CompileContext {
+    pub fn fingerprint(&self) -> String {
+        let hash = blake3::hash(&bincode::serialize(self).expect("serialize compiler invocation"));
+        hash.to_hex()[..24].to_owned()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildTarget {
     pub name: String,
     pub project_file: Option<PathBuf>,
+    #[serde(default)]
+    pub compile_contexts: Vec<CompileContext>,
     pub compiler_flavor: CompilerFlavor,
     pub arch_bits: u8,
     pub sources: Vec<PathBuf>,
@@ -187,8 +213,40 @@ pub struct AstCallArg {
     pub address_of_ident: Option<String>,
 }
 
+/// 1-based lines, 0-based UTF-16 columns, exclusive end (VS Code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallRange {
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+}
+
+impl CallRange {
+    pub fn contains(&self, line: usize, col: usize) -> bool {
+        (self.line, self.column) <= (line, col) && (line, col) < (self.end_line, self.end_column)
+    }
+}
+
+/// Indexed by caller and range, even if no target has been resolved yet.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSite {
+    pub caller: String,
+    pub file: String,
+    pub contexts: Vec<String>,
+    pub range: CallRange,
+    pub expr: String,
+    pub receiver: Option<String>,
+    pub args: Vec<AstCallArg>,
+    pub conditions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDirectCall {
+    pub result: Option<String>,
+    pub range: CallRange,
     pub callee: String,
     pub qualifier: Option<String>,
     pub line: usize,
@@ -200,6 +258,8 @@ pub struct AstDirectCall {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstIndirectCall {
+    pub range: CallRange,
+    pub args: Vec<AstCallArg>,
     pub receiver: String,
     pub receiver_type: Option<String>,
     pub field: Option<String>,
@@ -241,6 +301,7 @@ pub struct AstParamForward {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeFieldSummary {
+    pub is_virtual: bool,
     pub name: String,
     pub base_type: String,
     pub is_ptr: bool,
@@ -283,6 +344,7 @@ pub struct TableInitBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalVarSummary {
+    pub is_const: bool,
     pub name: String,
     pub type_str: String,
     pub base_type: String,
@@ -298,6 +360,9 @@ pub struct GlobalVarSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FuncSummary {
+    #[serde(default)]
+    pub instance_facts: crate::instance_flow::syntax::Facts,
+    pub file_key: String,
     pub name: String,
     pub qualified_name: String,
     pub class_name: Option<String>,
@@ -350,6 +415,10 @@ pub struct MacroCallInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileSymbolSummary {
+    /// Keys into the active summary map, distinct from physical source paths.
+    pub resolved_includes: Vec<String>,
+    pub contexts: Vec<String>,
+    pub parse_hash: [u8; 32],
     pub rel_file: String,
     pub abs_path: PathBuf,
     pub mtime_ns: u128,
@@ -398,6 +467,10 @@ pub struct SymbolNodeDto {
     pub is_weak: bool,
     pub is_callback: bool,
     pub is_isr: bool,
+    #[serde(default)]
+    pub is_isr_reachable: bool,
+    #[serde(default)]
+    pub has_race_risk: bool,
     pub has_state_machine: bool,
     pub stack_bytes: u32,
     pub frame_overhead_bytes: u32,
@@ -414,9 +487,21 @@ pub struct SymbolNodeDto {
     pub unexpanded_outgoing_count: usize,
 }
 
+/// Alternative paths are disjunctions. Conditions within a path are conjunctive.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchContext {
+    pub receiver: String,
+    pub allocated_types: Vec<String>,
+    pub predicates: Vec<String>,
+    pub conditions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelationEdgeDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_contexts: Vec<DispatchContext>,
     pub id: String,
     pub source: String,
     pub target: String,
@@ -424,10 +509,69 @@ pub struct RelationEdgeDto {
     pub relation_type: EdgeRelationType,
     pub label: Option<String>,
     pub registered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_abs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_line: Option<usize>,
     pub call_site_line: Option<usize>,
+    pub call_site_range: Option<CallRange>,
     pub call_site_file: Option<String>,
     pub call_site_expr: Option<String>,
     pub conditions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecDomainKind {
+    Main,
+    Isr,
+    RtosTask,
+    Initcall,
+    TableReg,
+    DriverOps,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryPathDto {
+    pub entry_id: String,
+    pub entry_name: String,
+    pub domain: ExecDomainKind,
+    pub file: String,
+    pub line_start: usize,
+    pub tag: String,
+    pub crosses_async: bool,
+    pub path_node_ids: Vec<String>,
+    pub path_node_names: Vec<String>,
+    pub path_edge_ids: Vec<String>,
+    pub sync_stack_bytes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedGlobalRiskDto {
+    pub name: String,
+    pub type_str: String,
+    pub file: String,
+    pub line: usize,
+    pub isr_accessors: Vec<String>,
+    pub task_accessors: Vec<String>,
+    pub is_race_risk: bool,
+    pub center_access: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallChainContextDto {
+    pub isr_reachable: bool,
+    pub task_reachable: bool,
+    pub isr_entries: Vec<String>,
+    pub task_entries: Vec<String>,
+    pub table_registrations: Vec<String>,
+    pub entry_paths: Vec<EntryPathDto>,
+    pub shared_globals: Vec<SharedGlobalRiskDto>,
+    pub race_global_names: Vec<String>,
+    pub max_sync_stack_bytes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,11 +583,14 @@ pub struct ButterflySliceResponse {
     pub edges: Vec<RelationEdgeDto>,
     pub total_incoming: usize,
     pub total_outgoing: usize,
+    pub call_context: CallChainContextDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorResolveResponse {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub origin_edge_id: Option<String>,
     pub focus_symbol: Option<SymbolNodeDto>,
     pub enclosing_symbol: Option<SymbolNodeDto>,
     pub matched_by: String,
@@ -656,6 +803,7 @@ pub struct ResolvedEdge {
     pub label: Option<String>,
     pub registered_at: Option<String>,
     pub call_site_line: Option<usize>,
+    pub call_site_range: Option<CallRange>,
     pub call_site_file: Option<String>,
     pub call_site_expr: Option<String>,
     pub conditions: Vec<String>,
@@ -666,12 +814,17 @@ pub fn make_symbol_id(
     name: &str,
     qualified_name: &str,
     is_static: bool,
-    class_name: Option<&str>,
-    param_count: usize,
+    is_cpp: bool,
+    signature: &str,
 ) -> String {
     let norm_file = rel_file.replace('\\', "/");
-    if class_name.is_some() {
-        format!("cxx:{}({})#{}", qualified_name, param_count, norm_file)
+    if is_cpp {
+        format!(
+            "cxx:{}:{}#{}",
+            qualified_name,
+            &blake3::hash(signature.as_bytes()).to_hex()[..16],
+            norm_file
+        )
     } else if is_static {
         format!("tu:{}#{}", norm_file, name)
     } else {
@@ -739,175 +892,4 @@ pub fn is_os_kernel_api(name: &str) -> bool {
         || low.starts_with("k_mutex_")
         || low.starts_with("k_msgq_")
         || low.starts_with("usb_osal_")
-}
-
-// =========================
-// Function X-Ray (Standalone Function Logic Perspective)
-// =========================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayGuardDto {
-    pub cond: String,
-    pub exit: String,
-    pub line: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayStepDto {
-    pub id: String,
-    /// "step" | "loop" | "loop_item" | "branch" | "exit" | "label_group"
-    pub kind: String,
-    pub title: String,
-    pub line_start: usize,
-    pub line_end: usize,
-    pub loop_cond: Option<String>,
-    pub brief: String,
-    pub vars_read: Vec<String>,
-    pub vars_write: Vec<String>,
-    pub calls: Vec<String>,
-    pub guards: Vec<XRayGuardDto>,
-    pub comments: Vec<String>,
-    pub ok_exit: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayFsmTransitionDto {
-    pub from: String,
-    pub to: String,
-    pub cond: String,
-    pub via_label: Option<String>,
-    /// "normal" | "warn" | "err" | "ok"
-    pub kind: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayFsmStateDto {
-    pub name: String,
-    pub line_start: usize,
-    pub line_end: usize,
-    pub summary: String,
-    pub vars_read: Vec<String>,
-    pub vars_write: Vec<String>,
-    pub calls: Vec<String>,
-    pub comments: Vec<String>,
-    pub transitions: Vec<XRayFsmTransitionDto>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayFsmDto {
-    pub state_var: String,
-    pub states: Vec<XRayFsmStateDto>,
-    pub transitions: Vec<XRayFsmTransitionDto>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayVarDto {
-    pub name: String,
-    pub role: String,
-    pub reads: usize,
-    pub writes: usize,
-    pub summary: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct XRayExitDto {
-    /// "ok" | "err" | "warn" | "goto_label"
-    pub kind: String,
-    pub label: String,
-    pub expr: String,
-    pub line: usize,
-    pub cond: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FunctionXRayResponse {
-    pub symbol_id: String,
-    pub name: String,
-    pub signature: String,
-    pub file: String,
-    pub abs_path: String,
-    pub line_start: usize,
-    pub line_end: usize,
-    pub line_count: usize,
-    /// "FSM" | "LOOP_DISPATCH" | "GUARD_PIPELINE" | "STEP_FLOW"
-    pub pattern: String,
-    pub pattern_label: String,
-    pub summary: String,
-    pub badges: Vec<String>,
-    pub pre_gates: Vec<XRayStepDto>,
-    pub fsm: Option<XRayFsmDto>,
-    pub steps: Vec<XRayStepDto>,
-    pub core_vars: Vec<XRayVarDto>,
-    pub exits: Vec<XRayExitDto>,
-}
-
-// =========================
-// Lightweight L0 Architecture Overview & L1 Focused Flow
-// =========================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleFeatureDto {
-    pub symbol_id: String,
-    pub name: String,
-    pub label: String,
-    pub file: String,
-    pub line_start: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleNodeDto {
-    pub id: String,
-    pub label: String,
-    pub subtitle: String,
-    pub color_key: String,
-    pub rank: usize,
-    pub file_count: usize,
-    pub fn_count: usize,
-    pub features: Vec<ModuleFeatureDto>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleBridgeEdgeDto {
-    pub id: String,
-    pub source_module_id: String,
-    pub target_module_id: String,
-    pub label: String,
-    pub call_count: usize,
-    pub has_callback: bool,
-    pub has_table: bool,
-    pub bidirectional: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArchitectureOverviewResponse {
-    pub project_name: String,
-    pub modules: Vec<ModuleNodeDto>,
-    pub bridges: Vec<ModuleBridgeEdgeDto>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FocusedFlowResponse {
-    pub title: String,
-    /// "FEATURE" | "BRIDGE"
-    pub kind: String,
-    pub center_symbol_id: Option<String>,
-    pub source_module_id: Option<String>,
-    pub target_module_id: Option<String>,
-    pub nodes: Vec<SymbolNodeDto>,
-    pub edges: Vec<RelationEdgeDto>,
-    pub expandable_downstream: HashMap<String, usize>,
-    pub expandable_upstream: HashMap<String, usize>,
 }

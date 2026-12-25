@@ -1,10 +1,26 @@
 # ChainAnalysis 调用链解析架构提案
 
-**状态：设计提案。** 本文是对现有 [整体架构说明](ARCHITECTURE.md) 的补充，聚焦调用链精度。目标是让使用者点中一处调用时，能看到当前构建目标下可能执行的函数、每个候选的来源，以及还有哪些信息无法确定。
+**状态：第一阶段已落地，第二、三阶段部分实现。** 本文是对现有 [整体架构说明](ARCHITECTURE.md) 的补充，聚焦调用链精度。目标是让使用者点中一处调用时，能看到当前构建目标下可能执行的函数、每个候选的来源，以及还有哪些信息无法确定。
+
+### 光标位置与对象实例
+
+Source Insight 公开说明了[沿类型与继承关系定位声明](https://www.sourceinsight.com/doc/v4/userguide/Manual/Concepts/Showing_Declarations_and_Definitions.htm)和[按当前符号选择关系](https://www.sourceinsight.com/doc/v4/userguide/Manual/Concepts/Relationship_Rules.htm)。本插件借鉴这两种行为。下述数据流算法由本工程实现，公开资料未说明 Source Insight 是否采用同样的算法。
+
+1. **记录来源**。光标选中可唯一定位的 C++ 调用点时，`graph/resolveAtCursor` 返回 `originEdgeId`。结构图和 Clang 校正请求把它传回 `graph/getButterflySlice`。选择定义则不携带来源。Qt 回调注册只提供跳转和业务入口证据。
+2. **识别对象**。[语法摘要](crates/flowsight-core/src/instance_flow/syntax.rs)记录源码位置、分支、赋值和构造参数。[构造与工厂索引](crates/flowsight-core/src/instance_flow/index.rs)把构造参数映射到保存它的成员，经过基类构造函数继续追踪。多个返回分支只保留一致的成员映射，局部变量按作用域和赋值时刻解析。
+3. **按路径求解**。[查询过程](crates/flowsight-core/src/instance_flow.rs)针对每条路径单独维护接收对象、参数、已知分配类型和条件。只有同一实例的同一字段才参与判断。两条路径进入共享函数时分别计算可达边，最后合并。虚调用边的 `dispatchContexts` 保留对象、分配类型、谓词和来源条件。反查事件路径时按正向顺序重放候选调用点。
+4. **保留不确定性**。直接选择公共方法时不继承上次的分支条件。虚调用有多个候选时不按名称顺序任选一个。正向查询深度超过 16 层或遍历超过 2048 条边时保留原始候选。静态结果不能判定外部改写、任意别名、运行时设备配置或跨线程调度顺序。最坏栈深估算继续使用保守的调用图。
+
+### 当前实现与边界
+
+- [翻译单元索引](crates/flowsight-core/src/translation_unit.rs) 按源文件及编译参数处理宏、强制包含和头文件依赖。相同头文件在不同宏分支下可以生成不同摘要。保存头文件时重算依赖它的翻译单元，浏览 Target 外文件使用独立图。缓存格式升级到 v8，首次打开需重建。预处理仍以静态推断为主，同一翻译单元内每个头文件只遍历一次，不能完整展开反复包含的 X 宏表。
+- [调用点索引](crates/flowsight-core/src/symbol_graph.rs) 按调用者和源码范围记录直接、间接及未解析调用。可用 `graph/getCallSites` 传入 `symbolId` 查询 `sites`。行号从 1 开始，列号从 0 开始，列按 UTF-16 计数，范围不含结束位置。两个图视图合并显示重复调用，点击连线可选具体位置。
+- 同参数个数的 C++ 重载已有独立符号，调用目标仍需结合语言服务进一步消歧。弱符号选择依据当前工程源码，尚未核对链接产物。操作表支持具体对象优先，以及从直接调用者传入本文件常量表地址时缩小派发候选。跨多层转发、别名和运行时改写仍需后续分析。
+- [八个定向回归用例](crates/flowsight-core/tests/call_graph_precision.rs) 可单独运行 `cargo test -p flowsight-core --test call_graph_precision`。
 
 ## 1. 现状与设计选择
 
-当前 Rust 核心用 Tree-sitter 提取 C/C++ 语法信息，由 `SymbolGraph` 生成主调用图。VS Code 扩展在用户聚焦函数后向活动语言服务查询下游调用，按函数名过滤，将结果作为 `LSP_HINTS` 发给界面。核心图和 LSP 提示使用不同的解析路径。已复现的典型表现包括不同源文件串用宏配置、同类型操作表串线、相同参数个数的 C++ 重载合并，以及一个函数内对同一目标的多个调用点丢失。[语法提取](crates/flowsight-core/src/ast_parser.rs) · [主图构建](crates/flowsight-core/src/symbol_graph.rs) · [扩展接入](extension/src/cursorFollower.ts)
+当前 Rust 核心用 Tree-sitter 提取 C/C++ 语法信息，由 `SymbolGraph` 生成主调用图。VS Code 扩展在用户聚焦函数后向活动语言服务查询下游调用，按函数名过滤，将结果作为 `LSP_HINTS` 发给界面。核心图和 LSP 提示使用不同的解析路径。重构前复现的问题包括不同源文件串用宏配置、同类型操作表串线、相同参数个数的 C++ 重载合并，以及一个函数内对同一目标的多个调用点丢失。[语法提取](crates/flowsight-core/src/ast_parser.rs) · [主图构建](crates/flowsight-core/src/symbol_graph.rs) · [扩展接入](extension/src/cursorFollower.ts)
 
 建议沿用 **Rust 模块化单体 + TypeScript 宿主 + React Webview**。Rust 统一维护源码事实、解析证据和查询结果。TS 宿主负责编辑器导航及语言服务通信。Webview 按用途聚合、展示结果。现有问题能通过保留编译上下文、调用位置和对象身份逐项验证，优先在现有引擎上改进。
 

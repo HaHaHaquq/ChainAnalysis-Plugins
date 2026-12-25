@@ -1,7 +1,25 @@
 export type DomainProfile = "EMBEDDED_MCU" | "LINUX_KERNEL" | "GENERAL_CCPP";
 export type ArchLayer = "APP" | "CORE" | "CALLBACK" | "HAL";
-export type EdgeKind = "DIRECT" | "OPS_TABLE" | "ASYNC_CALLBACK" | "WEAK_OVERRIDE" | "VIRTUAL_DISPATCH";
-export type EdgeRelationType = "CALL" | "BIND" | "INVOKE_CB" | "WEAK_HOOK" | "VIRTUAL_CALL";
+export type EdgeKind =
+  | "DIRECT"
+  | "OPS_TABLE"
+  | "ASYNC_CALLBACK"
+  | "WEAK_OVERRIDE"
+  | "VIRTUAL_DISPATCH";
+export type EdgeRelationType =
+  | "CALL"
+  | "BIND"
+  | "INVOKE_CB"
+  | "WEAK_HOOK"
+  | "VIRTUAL_CALL";
+
+export type ExecDomainKind =
+  | "MAIN"
+  | "ISR"
+  | "RTOS_TASK"
+  | "INITCALL"
+  | "TABLE_REG"
+  | "DRIVER_OPS";
 
 export interface LocalVarDto {
   name: string;
@@ -29,6 +47,8 @@ export interface SymbolNodeDto {
   isWeak: boolean;
   isCallback: boolean;
   isIsr: boolean;
+  isIsrReachable?: boolean;
+  hasRaceRisk?: boolean;
   hasStateMachine: boolean;
   stackBytes: number;
   frameOverheadBytes: number;
@@ -45,6 +65,13 @@ export interface SymbolNodeDto {
   unexpandedOutgoingCount: number;
 }
 
+export interface DispatchContextDto {
+  receiver: string;
+  allocatedTypes: string[];
+  predicates: string[];
+  conditions: string[];
+}
+
 export interface RelationEdgeDto {
   id: string;
   source: string;
@@ -53,110 +80,62 @@ export interface RelationEdgeDto {
   relationType: EdgeRelationType;
   label?: string | null;
   registeredAt?: string | null;
+  registeredAbsPath?: string | null;
+  registeredLine?: number | null;
   callSiteLine?: number | null;
+  callSiteRange?: { line: number; column: number; endLine: number; endColumn: number } | null;
   callSiteFile?: string | null;
   callSiteExpr?: string | null;
   conditions: string[];
+  dispatchContexts?: DispatchContextDto[];
+}
+
+export interface EntryPathDto {
+  entryId: string;
+  entryName: string;
+  domain: ExecDomainKind;
+  file: string;
+  lineStart: number;
+  tag: string;
+  crossesAsync: boolean;
+  pathNodeIds: string[];
+  pathNodeNames: string[];
+  pathEdgeIds: string[];
+  syncStackBytes: number;
+}
+
+export interface SharedGlobalRiskDto {
+  name: string;
+  typeStr: string;
+  file: string;
+  line: number;
+  isrAccessors: string[];
+  taskAccessors: string[];
+  isRaceRisk: boolean;
+  centerAccess: string;
+}
+
+export interface CallChainContextDto {
+  isrReachable: boolean;
+  taskReachable: boolean;
+  isrEntries: string[];
+  taskEntries: string[];
+  tableRegistrations: string[];
+  entryPaths: EntryPathDto[];
+  sharedGlobals: SharedGlobalRiskDto[];
+  raceGlobalNames: string[];
+  maxSyncStackBytes: number;
 }
 
 export interface ButterflySliceResponse {
+  buildTarget?: string;
   center: SymbolNodeDto;
   upstreamNodes: SymbolNodeDto[];
   downstreamNodes: SymbolNodeDto[];
   edges: RelationEdgeDto[];
   totalIncoming: number;
   totalOutgoing: number;
-}
-
-export interface StackMetricsDto {
-  maxStackBytes: number;
-  maxDepth: number;
-  criticalPathNodeIds: string[];
-  criticalPathEdgeIds: string[];
-  largeStackNodeIds: string[];
-  recursionNodeIds: string[];
-  recursionEdgeIds: string[];
-  hasRecursion: boolean;
-  runtimeReq: string;
-  osApisUsed: string[];
-  stackKind: string;
-  budgetStackBytes: number;
-  budgetSourceLabel: string;
-  budgetUsagePercent: number;
-  overflowRisk: string;
-  suCalibratedCount: number;
-}
-
-export interface CoreFileItemDto {
-  file: string;
-  absPath: string;
-  role: string;
-  functionCount: number;
-}
-
-export interface HalInterfaceItemDto {
-  node: SymbolNodeDto;
-  calledBy: string[];
-  viaKind: EdgeKind;
-}
-
-export interface ConfigMacroDto {
-  name: string;
-  defaultVal: string;
-  file: string;
-  purpose: string;
-}
-
-export interface GlobalVarDto {
-  name: string;
-  typeStr: string;
-  bytes: number;
-  file: string;
-  line: number;
-  isStatic: boolean;
-  section: string;
-  readers: string[];
-  writers: string[];
-  isCrossContext: boolean;
-}
-
-export interface PortingBoundaryDto {
-  coreFilesToCopy: CoreFileItemDto[];
-  halInterfacesToReplace: HalInterfaceItemDto[];
-  globalsUsed: GlobalVarDto[];
-  totalStaticRamBytes: number;
-  heapCallNodeIds: string[];
-  configMacros: ConfigMacroDto[];
-}
-
-export interface FlowStepDto {
-  id: string;
-  stage: string;
-  title: string;
-  nodeId: string;
-  detail: string;
-  tag: string;
-}
-
-export interface StateMachineTimelineDto {
-  ownerFnId: string;
-  ownerFnName: string;
-  switchExpr: string;
-  steps: { stateName: string; line: number; triggeredNodeIds: string[] }[];
-}
-
-export interface FeatureChainResponse {
-  domainProfile: DomainProfile;
-  rootSymbolId: string;
-  entryName: string;
-  summary: string;
-  nodes: SymbolNodeDto[];
-  edges: RelationEdgeDto[];
-  stackMetrics: StackMetricsDto;
-  portingBoundary: PortingBoundaryDto;
-  staticFlowOutline: FlowStepDto[];
-  stateMachines: StateMachineTimelineDto[];
-  dataRelays: GlobalVarDto[];
+  callContext: CallChainContextDto;
 }
 
 export interface IndexReadyPayload {
@@ -173,155 +152,21 @@ export interface IndexReadyPayload {
 }
 
 export interface HostStatePayload {
-  uiMode: "LIVE_BUTTERFLY" | "STUDIO";
   locked: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
   includeBindEdges: boolean;
   enclosingSymbolId: string | null;
   matchedBy: string;
+  expandedUpstreamIds: string[];
+  expandedDownstreamIds: string[];
   butterfly: ButterflySliceResponse | null;
-  studio: FeatureChainResponse | null;
-  overview: ArchitectureOverviewResponse | null;
-  focusedFlow: FocusedFlowResponse | null;
   readyInfo: IndexReadyPayload | null;
   isBottomDocked: boolean;
-}
-
-export interface ModuleFeatureDto {
-  symbolId: string;
-  name: string;
-  label: string;
-  file: string;
-  lineStart: number;
-}
-
-export interface ModuleNodeDto {
-  id: string;
-  label: string;
-  subtitle: string;
-  colorKey: string;
-  rank: number;
-  fileCount: number;
-  fnCount: number;
-  features: ModuleFeatureDto[];
-}
-
-export interface ModuleBridgeEdgeDto {
-  id: string;
-  sourceModuleId: string;
-  targetModuleId: string;
-  label: string;
-  callCount: number;
-  hasCallback: boolean;
-  hasTable: boolean;
-  bidirectional: boolean;
-}
-
-export interface ArchitectureOverviewResponse {
-  projectName: string;
-  modules: ModuleNodeDto[];
-  bridges: ModuleBridgeEdgeDto[];
-}
-
-export interface FocusedFlowResponse {
-  title: string;
-  kind: "FEATURE" | "BRIDGE" | string;
-  centerSymbolId: string | null;
-  sourceModuleId: string | null;
-  targetModuleId: string | null;
-  nodes: SymbolNodeDto[];
-  edges: RelationEdgeDto[];
-  expandableDownstream: Record<string, number>;
-  expandableUpstream: Record<string, number>;
 }
 
 export interface LspHintItem {
   name: string;
   filePath: string;
   line1Based: number;
-}
-
-export interface XRayGuardDto {
-  cond: string;
-  exit: string;
-  line: number;
-}
-
-export interface XRayStepDto {
-  id: string;
-  kind: "step" | "loop" | "loop_item" | "branch" | "exit" | "label_group" | string;
-  title: string;
-  lineStart: number;
-  lineEnd: number;
-  loopCond?: string | null;
-  brief: string;
-  varsRead: string[];
-  varsWrite: string[];
-  calls: string[];
-  guards: XRayGuardDto[];
-  comments: string[];
-  okExit?: string | null;
-}
-
-export interface XRayFsmTransitionDto {
-  from: string;
-  to: string;
-  cond: string;
-  viaLabel?: string | null;
-  kind: "normal" | "warn" | "err" | "ok" | string;
-}
-
-export interface XRayFsmStateDto {
-  name: string;
-  lineStart: number;
-  lineEnd: number;
-  summary: string;
-  varsRead: string[];
-  varsWrite: string[];
-  calls: string[];
-  comments: string[];
-  transitions: XRayFsmTransitionDto[];
-}
-
-export interface XRayFsmDto {
-  stateVar: string;
-  states: XRayFsmStateDto[];
-  transitions: XRayFsmTransitionDto[];
-}
-
-export interface XRayVarDto {
-  name: string;
-  role: string;
-  reads: number;
-  writes: number;
-  summary: string;
-}
-
-export interface XRayExitDto {
-  kind: "ok" | "err" | "warn" | "goto_label" | string;
-  label: string;
-  expr: string;
-  line: number;
-  cond: string;
-}
-
-export interface FunctionXRayResponse {
-  symbolId: string;
-  name: string;
-  signature: string;
-  file: string;
-  absPath: string;
-  lineStart: number;
-  lineEnd: number;
-  lineCount: number;
-  pattern: "FSM" | "LOOP_DISPATCH" | "GUARD_PIPELINE" | "STEP_FLOW" | string;
-  patternLabel: string;
-  summary: string;
-  badges: string[];
-  preGates: XRayStepDto[];
-  fsm: XRayFsmDto | null;
-  steps: XRayStepDto[];
-  coreVars: XRayVarDto[];
-  exits: XRayExitDto[];
 }

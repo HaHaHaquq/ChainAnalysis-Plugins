@@ -78,6 +78,7 @@ pub fn build_feature_chain(
         .ok_or_else(|| format!("Symbol not found: {}", root_symbol_id))?;
 
     // Collect subgraph nodes: 1 hop upstream (if not main) + downstream BFS up to max_depth/max_nodes
+    let excluded = graph.excluded_dispatch_edges(root_symbol_id);
     let mut collected_ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -86,7 +87,10 @@ pub fn build_feature_chain(
 
     if root_node.name != "main" {
         if let Some(in_eids) = graph.incoming.get(root_symbol_id) {
-            for eid in in_eids.iter().take(4) {
+            for eid in in_eids {
+                if collected_ids.len() >= 5 {
+                    break;
+                }
                 if let Some(e) = graph.edges.get(eid) {
                     if seen.insert(e.source.clone()) {
                         collected_ids.push(e.source.clone());
@@ -103,6 +107,9 @@ pub fn build_feature_chain(
         }
         if let Some(out_eids) = graph.outgoing.get(&curr) {
             for eid in out_eids {
+                if excluded.contains(eid) {
+                    continue;
+                }
                 if let Some(e) = graph.edges.get(eid) {
                     if seen.insert(e.target.clone()) {
                         collected_ids.push(e.target.clone());
@@ -133,13 +140,21 @@ pub fn build_feature_chain(
     let node_map: HashMap<String, SymbolNodeDto> =
         nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
 
-    let edges: Vec<_> = graph
+    let mut edges: Vec<_> = graph
         .edges
         .values()
-        .filter(|e| seen.contains(&e.source) && seen.contains(&e.target))
+        .filter(|e| {
+            !excluded.contains(&e.id) && seen.contains(&e.source) && seen.contains(&e.target)
+        })
         .map(edge_to_dto)
         .collect();
 
+    edges.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.call_site_range.cmp(&b.call_site_range))
+            .then_with(|| a.target.cmp(&b.target))
+    });
     let stack_metrics = compute_stack_metrics(
         graph,
         model,
@@ -186,7 +201,10 @@ fn compute_stack_metrics(
     for id in node_ids {
         adj.insert(id.clone(), Vec::new());
     }
+    // Each site is navigable. Parallel calls to one target have the same stack cost.
+    let mut pairs = HashSet::new();
     for e in edges {
+        if !pairs.insert((&e.source, &e.target)) { continue; }
         if let Some(v) = adj.get_mut(&e.source) {
             v.push(e);
         }
@@ -421,7 +439,12 @@ fn compute_porting_boundary(
     }
 
     // Transitive #include closure from core/app files
-    let mut queue: VecDeque<String> = file_roles.keys().cloned().collect();
+    let mut queue: VecDeque<String> = node_ids
+        .iter()
+        .filter_map(|id| graph.func_meta.get(id))
+        .filter(|f| file_roles.contains_key(&f.rel_file))
+        .map(|f| f.file_key.clone())
+        .collect();
     let mut visited_files: HashSet<String> = queue.iter().cloned().collect();
     while let Some(cur) = queue.pop_front() {
         if let Some(incs) = graph.file_includes_resolved.get(&cur) {
@@ -429,7 +452,7 @@ fn compute_porting_boundary(
                 if visited_files.insert(inc.clone()) {
                     queue.push_back(inc.clone());
                     file_roles
-                        .entry(inc.clone())
+                        .entry(graph.file_paths.get(inc).unwrap_or(inc).clone())
                         .or_insert_with(|| ("HEADER".to_string(), 0));
                 }
             }

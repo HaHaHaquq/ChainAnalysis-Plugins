@@ -188,10 +188,9 @@ pub fn handle_request(
             };
             match engine.switch_target(target_name) {
                 Ok(ready) => {
-                    transport.send_notification(
-                        "flowsight/indexReady",
-                        serde_json::to_value(&ready).unwrap_or(Value::Null),
-                    );
+                    let mut notification = json!(&ready);
+                    notification["targetChange"] = json!("manual");
+                    transport.send_notification("flowsight/indexReady", notification);
                     transport.send_response(id, serde_json::to_value(ready).unwrap_or(Value::Null));
                 }
                 Err(e) => transport.send_error(id, -32001, &e),
@@ -228,11 +227,45 @@ pub fn handle_request(
                 transport.send_response(id, json!({ "focusSymbol": null, "matchedBy": "INDEXING" }));
                 return;
             };
+            // A manual switch can refresh a shared file in the selected target.
+            // Never immediately undo it by following the previous editor again.
+            let current_only = params.get("useCurrentTarget").and_then(Value::as_bool).unwrap_or(false);
+            if !current_only {
+                match engine.select_file_target(file_path) {
+                    Ok(Some(ready)) => {
+                        let mut notification = json!(ready);
+                        notification["targetChange"] = json!("cursor");
+                        transport.send_notification("flowsight/indexReady", notification);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        transport.send_error(id, -32001, &err);
+                        return;
+                    }
+                }
+            }
             let mut res = engine.resolve_at_cursor(file_path, line, col);
-            if res.matched_by == "NO_FILE_INDEX" && engine.ensure_file_indexed(file_path) {
+            if !current_only && res.matched_by == "NO_FILE_INDEX" && engine.ensure_file_indexed(file_path) {
                 res = engine.resolve_at_cursor(file_path, line, col);
             }
-            transport.send_response(id, serde_json::to_value(res).unwrap_or(Value::Null));
+            let mut response=serde_json::to_value(res).unwrap_or(Value::Null);
+            response["buildTarget"]=json!(engine.model.active_target().map(|t| &t.name));
+            transport.send_response(id, response);
+        }
+        "graph/getCallSites" => {
+            let Some(caller) = params.get("symbolId").and_then(Value::as_str) else {
+                transport.send_error(id, -32602, "Missing symbolId");
+                return;
+            };
+            let guard = state.lock().unwrap();
+            let Some(engine) = guard.engine.as_ref() else {
+                transport.send_error(id, -32000, "Workspace not initialized");
+                return;
+            };
+            match engine.call_sites(caller) {
+                Some(sites) => transport.send_response(id, json!({ "sites": sites })),
+                None => transport.send_error(id, -32004, "Function not found"),
+            }
         }
         "graph/getButterflySlice" => {
             let Some(center_id) = params.get("centerSymbolId").and_then(|v| v.as_str()) else {
@@ -247,15 +280,54 @@ pub fn handle_request(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let guard = state.lock().unwrap();
-            let Some(engine) = guard.engine.as_ref() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
+            let origin = params.get("originEdgeId").and_then(Value::as_str).map(str::to_owned);
+            let expanded_up: Vec<String> = params
+                .get("expandedUpstreamIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let expanded_down: Vec<String> = params
+                .get("expandedDownstreamIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let center_id=center_id.to_owned();
+            let job=if params.get("clangAst").and_then(Value::as_bool).unwrap_or(true) {
+                state.lock().unwrap().engine.as_ref().and_then(|e|e.clang_job(&center_id))
+            }else{None};
+            let asynchronous=job.is_some();
+            let respond=move||{
+                // Clang may be building a preamble. Never hold the workspace lock
+                // while waiting for it, and discard results from a previous target.
+                let result=job.as_ref().map(|j|j.run());
+                let mut guard=state.lock().unwrap();
+                let Some(engine)=guard.engine.as_mut() else {
+                    transport.send_error(id,-32000,"Workspace not initialized");
+                    return;
+                };
+                if job.as_ref().is_some_and(|j| !engine.matches_clang_job(j)){
+                    transport.send_error(id,-32801,"Source or target changed");
+                    return;
+                }
+                if let Some(Ok(ast))=&result{
+                    engine.graph.apply_clang_ast(&center_id,ast);
+                }
+                match engine.graph_for(&center_id).slice_interactive(&center_id, up, down, max_side, inc_bind, origin.as_deref(), &expanded_up, &expanded_down) {
+                    Some(slice) => {
+                        let mut value=serde_json::to_value(slice).unwrap_or(Value::Null);
+                        value["buildTarget"]=json!(engine.model.active_target().map(|t| &t.name));
+                        if let Some(result)=result{
+                            match result{
+                                Ok(ast)=>value["clangAst"]=json!(ast),
+                                Err(err)=>value["clangFallback"]=json!(err),
+                            }
+                        }
+                        transport.send_response(id,value);
+                    },
+                    None=>transport.send_error(id,-32004,"Symbol not found"),
+                }
             };
-            match engine.get_butterfly_slice(center_id, up, down, max_side, inc_bind) {
-                Some(slice) => transport.send_response(id, serde_json::to_value(slice).unwrap_or(Value::Null)),
-                None => transport.send_error(id, -32004, "Symbol not found"),
-            }
+            if asynchronous {thread::spawn(respond);}else{respond();}
         }
         "entries/list" => {
             let guard = state.lock().unwrap();
@@ -310,68 +382,6 @@ pub fn handle_request(
             };
             match engine.export_porting_bundle(root_id, &overrides, export_dir.as_deref()) {
                 Ok(bundle) => transport.send_response(id, serde_json::to_value(bundle).unwrap_or(Value::Null)),
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
-        }
-        "studio/getFunctionXRay" => {
-            let Some(symbol_id) = params.get("symbolId").and_then(|v| v.as_str()) else {
-                transport.send_error(id, -32602, "Missing symbolId");
-                return;
-            };
-            let guard = state.lock().unwrap();
-            let Some(engine) = guard.engine.as_ref() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.get_function_xray(symbol_id) {
-                Ok(xray) => transport.send_response(id, serde_json::to_value(xray).unwrap_or(Value::Null)),
-                Err(e) => transport.send_error(id, -32001, &e),
-            }
-        }
-        "overview/getArchitecture" => {
-            let guard = state.lock().unwrap();
-            let Some(engine) = guard.engine.as_ref() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            let overview = engine.get_architecture_overview();
-            transport.send_response(id, serde_json::to_value(overview).unwrap_or(Value::Null));
-        }
-        "overview/getFocusedFlow" => {
-            let kind = params
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("FEATURE");
-            let symbol_id = params.get("symbolId").and_then(|v| v.as_str());
-            let source_module_id = params.get("sourceModuleId").and_then(|v| v.as_str());
-            let target_module_id = params.get("targetModuleId").and_then(|v| v.as_str());
-            let include_indirect = params
-                .get("includeIndirect")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let expanded_ids: Vec<String> = params
-                .get("expandedIds")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let guard = state.lock().unwrap();
-            let Some(engine) = guard.engine.as_ref() else {
-                transport.send_error(id, -32000, "Workspace not initialized");
-                return;
-            };
-            match engine.get_focused_flow(
-                kind,
-                symbol_id,
-                source_module_id,
-                target_module_id,
-                &expanded_ids,
-                include_indirect,
-            ) {
-                Ok(flow) => transport.send_response(id, serde_json::to_value(flow).unwrap_or(Value::Null)),
                 Err(e) => transport.send_error(id, -32001, &e),
             }
         }

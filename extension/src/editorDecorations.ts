@@ -25,7 +25,8 @@ export class EditorSyncManager implements vscode.CodeLensProvider, vscode.Dispos
   public async jumpAndFlash(
     absPath: string,
     line1Based: number,
-    conditionHint?: string
+    conditionHint?: string,
+    column = 0
   ): Promise<void> {
     if (!absPath) return;
     try {
@@ -38,7 +39,8 @@ export class EditorSyncManager implements vscode.CodeLensProvider, vscode.Dispos
 
       const lineIdx = Math.max(0, Math.min(doc.lineCount - 1, line1Based - 1));
       const range = new vscode.Range(lineIdx, 0, lineIdx, doc.lineAt(lineIdx).text.length);
-      editor.selection = new vscode.Selection(range.start, range.start);
+      const position = new vscode.Position(lineIdx, Math.max(0, Math.min(column, range.end.character)));
+      editor.selection = new vscode.Selection(position, position);
       editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
 
       const decoOpts: vscode.DecorationOptions = conditionHint

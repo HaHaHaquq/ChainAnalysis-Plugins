@@ -1,10 +1,6 @@
-use crate::ast_parser::{extract_active_includes, parse_file_summary};
 use crate::cache_store::{
-    blake3_bytes, default_cache_dir, file_mtime_and_size, hash_defines, load_cache,
-    save_cache_merged, AsyncCacheWriter,
+    blake3_bytes, default_cache_dir, load_cache, save_cache_merged, AsyncCacheWriter,
 };
-use crate::function_xray::analyze_function_xray;
-use crate::overview::{build_architecture_overview, build_focused_flow};
 use crate::project_db::{
     discover_project_model, is_header_ext, is_source_ext, normalize_slash, read_text_auto,
     synthesize_compile_commands,
@@ -13,29 +9,32 @@ use crate::stack_porting::{
     build_feature_chain, generate_porting_bundle, parse_su_text, scan_su_stack_usage_files,
 };
 use crate::symbol_graph::SymbolGraph;
+use crate::translation_unit::{self, Overlays};
 use crate::types::{
-    ArchLayer, ArchitectureOverviewResponse, ButterflySliceResponse, CodeLensItemDto,
+    ArchLayer, ButterflySliceResponse, CodeLensItemDto,
     CursorResolveResponse, FeatureChainResponse, FeatureEntryDto, FileSymbolSummary,
-    FocusedFlowResponse, FunctionXRayResponse, IndexProgressPayload, IndexReadyPayload,
-    PortingBundleResponse, ProjectSourceKind, SymbolNodeDto, WorkspaceInitSummary,
-    WorkspaceProjectModel,
+    IndexProgressPayload, IndexReadyPayload,
+    PortingBundleResponse, SymbolNodeDto, WorkspaceInitSummary, WorkspaceProjectModel,
 };
-use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAX_CLOSURE_HEADERS: usize = 4096;
 const CACHE_DEBOUNCE_MS: u64 = 1200;
 
 pub struct WorkspaceEngine {
     pub model: WorkspaceProjectModel,
     pub cache_dir: PathBuf,
+    cache_root: PathBuf,
     pub summaries: HashMap<String, FileSymbolSummary>,
     pub su_stacks: HashMap<String, u32>,
     pub graph: SymbolGraph,
     cache_writer: AsyncCacheWriter,
+    cache_hash: [u8; 32],
+    pub(crate) overlays: Overlays,
+    pub(crate) clang:crate::clang_ast::Session,
+    browse: HashMap<PathBuf, SymbolGraph>,
     last_change_fast_patched: bool,
 }
 
@@ -49,7 +48,7 @@ impl WorkspaceEngine {
         let mut model = discover_project_model(workspace_root);
         if let Some(pref) = preferred_target {
             if let Some(idx) = model.targets.iter().position(|t| t.name == pref) {
-                model.active_target_index = idx;
+                crate::build_context::activate(&mut model, idx);
             }
         }
         if let Some(bits) = arch_bits_override {
@@ -88,353 +87,44 @@ impl WorkspaceEngine {
         F: FnMut(IndexProgressPayload),
     {
         let started = Instant::now();
-        let active_defines: Vec<(String, Option<String>)> = model
-            .active_target()
-            .map(|t| t.defines.clone())
-            .unwrap_or_default();
-        let defines_map: HashMap<String, Option<String>> = active_defines.iter().cloned().collect();
-        let strict_macros = !defines_map.is_empty();
-        let def_hash = hash_defines(&active_defines);
-
-        let cached_map = load_cache(&cache_dir, def_hash);
-
+        let units = translation_unit::contexts(&model);
+        let cache_hash = blake3_bytes(
+            &bincode::serialize(&(model.source_kind, model.active_target()))
+                .expect("serialize active target"),
+        );
+        let cache_root=cache_dir.clone();
+        let cache_dir = if model.source_kind == crate::types::ProjectSourceKind::CompileCommands && model.targets.len()>1 {
+            cache_dir.join(format!("db-{}",&blake3::hash(model.active_target().unwrap().name.as_bytes()).to_hex()[..16]))
+        } else {cache_dir};
+        let cached = load_cache(&cache_dir, cache_hash);
         on_progress(IndexProgressPayload {
             percent: 10,
-            stage: "解析 Target #include 头文件闭包与增量缓存...".to_string(),
+            stage: "按翻译单元解析包含关系和调用点".into(),
             detail: String::new(),
             indexed_files: 0,
-            total_files: 0,
+            total_files: units.len(),
         });
-
-        // Build target file set via active Target sources + explicit target headers +
-        // active-branch `#include` closure resolved strictly against `include_dirs` (and
-        // current-file parent directory). Avoids scanning thousands of unrelated chip SDK
-        // headers while automatically discovering external `../../SDK/inc` headers!
-        let excluded_keys: HashSet<String> = model
-            .active_target()
-            .map(|t| t.excluded_files.iter().map(|p| path_dedup_key(p)).collect())
-            .unwrap_or_default();
-
-        let include_dirs: Vec<PathBuf> = model
-            .active_target()
-            .map(|t| t.include_dirs.clone())
-            .unwrap_or_default();
-
-        let mut queue: VecDeque<PathBuf> = VecDeque::new();
-        let mut visited_keys: HashSet<String> = HashSet::new();
-        let mut seen_rel: HashSet<String> = HashSet::new();
-
-        let enqueue_path = |p: PathBuf,
-                                q: &mut VecDeque<PathBuf>,
-                                visited: &mut HashSet<String>| {
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if !is_source_ext(ext) && !is_header_ext(ext) {
-                return false;
-            }
-            let key = path_dedup_key(&p);
-            if excluded_keys.contains(&key) {
-                return false;
-            }
-            if visited.insert(key) {
-                q.push_back(p);
-                true
-            } else {
-                false
-            }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(1)
+            .clamp(1, 6);
+        let parse = || {
+            translation_unit::index(
+                &model,
+                &units,
+                &Overlays::new(),
+                &cached,
+                &mut HashMap::new(),
+            )
         };
-
-        if let Some(t) = model.active_target() {
-            for s in &t.sources {
-                enqueue_path(s.clone(), &mut queue, &mut visited_keys);
-            }
-            for h in &t.headers {
-                enqueue_path(h.clone(), &mut queue, &mut visited_keys);
-            }
-            // Header-only bare directory fallback (0 sources discovered)
-            if model.source_kind == ProjectSourceKind::IncludeInferred && t.sources.is_empty() {
-                for h in &model.all_header_files {
-                    enqueue_path(h.clone(), &mut queue, &mut visited_keys);
-                }
-            }
-        }
-
-        let mut summaries: HashMap<String, FileSymbolSummary> = HashMap::new();
-        let mut to_parse_headers: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
-        let mut to_parse_sources: Vec<(String, PathBuf, String, u128, u64, [u8; 32])> = Vec::new();
-        let mut cache_hit_count = 0usize;
-        let mut discovered_headers = 0usize;
-        let mut bfs_defines = defines_map.clone();
-        let mut inc_resolve_cache: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
-        let mut bfs_pass = 0usize;
-
-        loop {
-            let prev_def_count = bfs_defines.len();
-            while let Some(abs) = queue.pop_front() {
-                let rel = to_workspace_rel(&model.root_dir, &abs);
-                if !seen_rel.insert(rel.clone()) {
-                    continue;
-                }
-                let is_hdr = is_header_path(&rel);
-                let is_cfg_hdr = is_hdr && is_config_header_name(&rel);
-
-                let (mtime_ns, file_size) = file_mtime_and_size(&abs);
-                let mut active_includes: Option<Vec<String>> = None;
-
-                if let Some(prev) = cached_map.get(&rel) {
-                    if prev.mtime_ns == mtime_ns && prev.file_size == file_size && mtime_ns != 0 {
-                        cache_hit_count += 1;
-                        active_includes = Some(prev.includes.clone());
-                        if is_cfg_hdr {
-                            merge_non_guard_defines(&mut bfs_defines, &prev.all_defines);
-                        }
-                        summaries.insert(rel.clone(), prev.clone());
-                    }
-                }
-
-                if active_includes.is_none() {
-                    let Some(text) = read_text_auto(&abs) else {
-                        continue;
-                    };
-                    let chash = blake3_bytes(text.as_bytes());
-                    if let Some(prev) = cached_map.get(&rel) {
-                        if prev.content_hash == chash {
-                            let mut updated = prev.clone();
-                            updated.mtime_ns = mtime_ns;
-                            updated.file_size = file_size;
-                            cache_hit_count += 1;
-                            active_includes = Some(updated.includes.clone());
-                            if is_cfg_hdr {
-                                merge_non_guard_defines(&mut bfs_defines, &updated.all_defines);
-                            }
-                            summaries.insert(rel.clone(), updated);
-                        }
-                    }
-                    if active_includes.is_none() {
-                        let (incs, cfg_defs) =
-                            extract_active_includes(&text, &bfs_defines, strict_macros, is_cfg_hdr);
-                        if is_cfg_hdr {
-                            merge_non_guard_defines(&mut bfs_defines, &cfg_defs);
-                        }
-                        active_includes = Some(incs);
-                        if is_hdr {
-                            to_parse_headers.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
-                        } else {
-                            to_parse_sources.push((rel.clone(), abs.clone(), text, mtime_ns, file_size, chash));
-                        }
-                    }
-                }
-
-                if let Some(incs) = active_includes {
-                    for inc in incs {
-                        if discovered_headers >= MAX_CLOSURE_HEADERS {
-                            break;
-                        }
-                        if let Some(resolved) = resolve_include_path(
-                            &abs,
-                            &inc,
-                            &include_dirs,
-                            &model.root_dir,
-                            &mut inc_resolve_cache,
-                        ) {
-                            if enqueue_path(resolved, &mut queue, &mut visited_keys) {
-                                discovered_headers += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // If `*conf*`/`*cfg*` headers unlocked new macros during BFS, re-scan already-read
-            // files in memory so conditional `#include`s that appeared earlier in the queue
-            // (e.g. `app.c` popped before `usb_conf.h`) also enter the closure on cold start.
-            bfs_pass += 1;
-            if bfs_defines.len() == prev_def_count
-                || bfs_pass >= 3
-                || discovered_headers >= MAX_CLOSURE_HEADERS
-            {
-                break;
-            }
-            for (rel, abs, text, _, _, _) in to_parse_sources.iter().chain(to_parse_headers.iter()) {
-                let scan_defs = if is_header_path(rel) && is_config_header_name(rel) {
-                    &defines_map
-                } else {
-                    &bfs_defines
-                };
-                let (incs, _) = extract_active_includes(text, scan_defs, strict_macros, false);
-                for inc in incs {
-                    if discovered_headers >= MAX_CLOSURE_HEADERS {
-                        break;
-                    }
-                    if let Some(resolved) = resolve_include_path(
-                        abs,
-                        &inc,
-                        &include_dirs,
-                        &model.root_dir,
-                        &mut inc_resolve_cache,
-                    ) {
-                        if enqueue_path(resolved, &mut queue, &mut visited_keys) {
-                            discovered_headers += 1;
-                        }
-                    }
-                }
-            }
-            if queue.is_empty() {
-                break;
-            }
-        }
-
-        let total_files = summaries.len() + to_parse_headers.len() + to_parse_sources.len();
-        on_progress(IndexProgressPayload {
-            percent: 20,
-            stage: "比对文件指纹与增量缓存...".to_string(),
-            detail: format!("Target 闭包共 {} 个 C/C++ 文件 (缓存命中 {})", total_files, cache_hit_count),
-            indexed_files: cache_hit_count,
-            total_files,
-        });
-
-        // Controlled rayon threadpool (max(1, cpus / 2), capped at 6) to avoid CPU spikes!
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        let threads = (cpus / 2).clamp(1, 6);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .ok();
-
-        let empty_consts = HashMap::new();
-        let empty_vars = HashMap::new();
-
-        if !to_parse_headers.is_empty() {
-            on_progress(IndexProgressPayload {
-                percent: 35,
-                stage: format!("并行解析头文件类型与宏定义 ({} 个变更)...", to_parse_headers.len()),
-                detail: String::new(),
-                indexed_files: cache_hit_count,
-                total_files,
-            });
-            let parsed_hdrs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
-                p.install(|| {
-                    to_parse_headers
-                        .par_iter()
-                        .map(|(rel, abs, text, mt, sz, ch)| {
-                            let hdr_defs = if is_config_header_name(rel) {
-                                &defines_map
-                            } else {
-                                &bfs_defines
-                            };
-                            parse_file_summary(
-                                rel,
-                                abs,
-                                text,
-                                *mt,
-                                *sz,
-                                *ch,
-                                hdr_defs,
-                                strict_macros,
-                                &empty_consts,
-                                &empty_vars,
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                to_parse_headers
-                    .iter()
-                    .map(|(rel, abs, text, mt, sz, ch)| {
-                        let hdr_defs = if is_config_header_name(rel) {
-                            &defines_map
-                        } else {
-                            &bfs_defines
-                        };
-                        parse_file_summary(
-                            rel,
-                            abs,
-                            text,
-                            *mt,
-                            *sz,
-                            *ch,
-                            hdr_defs,
-                            strict_macros,
-                            &empty_consts,
-                            &empty_vars,
-                        )
-                    })
-                    .collect()
+        let (summaries, cache_hit_count) =
+            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(parse),
+                Err(_) => parse(),
             };
-            for s in parsed_hdrs {
-                summaries.insert(s.rel_file.clone(), s);
-            }
-        }
-
-        // Gather global constants & header var types for source parsing
-        let mut ext_consts: HashMap<String, i64> = HashMap::new();
-        let mut ext_var_types: HashMap<String, String> = HashMap::new();
-        for s in summaries.values() {
-            for (k, v) in &s.const_macros {
-                ext_consts.entry(k.clone()).or_insert(*v);
-            }
-            for g in &s.globals {
-                if !g.base_type.is_empty() {
-                    ext_var_types.entry(g.name.clone()).or_insert_with(|| g.base_type.clone());
-                }
-            }
-        }
-
-        if !to_parse_sources.is_empty() {
-            on_progress(IndexProgressPayload {
-                percent: 65,
-                stage: format!("并行解析 C/C++ 源码 AST ({} 个变更)...", to_parse_sources.len()),
-                detail: String::new(),
-                indexed_files: cache_hit_count + to_parse_headers.len(),
-                total_files,
-            });
-            let parsed_srcs: Vec<FileSymbolSummary> = if let Some(ref p) = pool {
-                p.install(|| {
-                    to_parse_sources
-                        .par_iter()
-                        .map(|(rel, abs, text, mt, sz, ch)| {
-                            parse_file_summary(
-                                rel,
-                                abs,
-                                text,
-                                *mt,
-                                *sz,
-                                *ch,
-                                &bfs_defines,
-                                strict_macros,
-                                &ext_consts,
-                                &ext_var_types,
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                to_parse_sources
-                    .iter()
-                    .map(|(rel, abs, text, mt, sz, ch)| {
-                        parse_file_summary(
-                            rel,
-                            abs,
-                            text,
-                            *mt,
-                            *sz,
-                            *ch,
-                            &bfs_defines,
-                            strict_macros,
-                            &ext_consts,
-                            &ext_var_types,
-                        )
-                    })
-                    .collect()
-            };
-            for s in parsed_srcs {
-                summaries.insert(s.rel_file.clone(), s);
-            }
-        }
-
-        if !to_parse_headers.is_empty() || !to_parse_sources.is_empty() {
-            let _ = save_cache_merged(&cache_dir, def_hash, &summaries);
+        let total_files = summaries.len();
+        if cache_hit_count != total_files {
+            let _ = save_cache_merged(&cache_dir, cache_hash, &summaries);
         }
 
         on_progress(IndexProgressPayload {
@@ -478,9 +168,14 @@ impl WorkspaceEngine {
         let engine = Self {
             model,
             cache_dir,
+            cache_root,
             summaries,
             su_stacks,
             graph,
+            cache_hash,
+            overlays: Overlays::new(),
+            clang: Default::default(),
+            browse: HashMap::new(),
             cache_writer: AsyncCacheWriter::new(Duration::from_millis(CACHE_DEBOUNCE_MS)),
             last_change_fast_patched: false,
         };
@@ -495,210 +190,170 @@ impl WorkspaceEngine {
         self.last_change_fast_patched
     }
 
-    /// Lazily index a C/C++ source or header file (plus its missing `#include` closure)
-    /// when the user opens or places the cursor in a file not covered by initial Target closure.
-    pub fn ensure_file_indexed(&mut self, file_path: &str) -> bool {
-        let abs_raw = {
-            let p = Path::new(file_path);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.model.root_dir.join(p)
-            }
-        };
-        if !abs_raw.is_file() {
-            return false;
-        }
-        let ext = abs_raw.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if !is_source_ext(ext) && !is_header_ext(ext) {
-            return false;
-        }
-        let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
-        let rel = to_workspace_rel(&self.model.root_dir, &abs);
-        if self.summaries.contains_key(&rel) {
-            return false;
-        }
-        self.did_change_file(file_path, None).is_ok()
+    fn absolute(&self, file_path: &str) -> PathBuf {
+        let path = self.model.root_dir.join(file_path);
+        fs::canonicalize(&path).unwrap_or(path)
     }
 
-    /// Incremental single-file reparse (< 5ms) when a file is edited or saved in VS Code.
-    /// Uses content-hash short-circuiting, O(1-file) local graph patching when the file's
-    /// global interface is unchanged, and debounced background cache persistence.
+    /// Out-of-target files remain navigable without contributing firmware symbols.
+    pub fn ensure_file_indexed(&mut self, file_path: &str) -> bool {
+        let path = self.absolute(file_path);
+        if !path.is_file()
+            || self.browse.contains_key(&path)
+            || self.summaries.values().any(|s| s.abs_path == path)
+        {
+            return false;
+        }
+        self.index_for_browsing(path).is_ok()
+    }
+
+    fn index_for_browsing(&mut self, path: PathBuf) -> Result<usize, String> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !is_source_ext(ext) && !is_header_ext(ext) {
+            return Err("Unsupported source file".into());
+        }
+        let target = self.model.active_target().ok_or("No active target")?;
+        let ctx = target.context_for(&path, &self.model.root_dir);
+        let (summaries, _) = translation_unit::index(
+            &self.model,
+            &[ctx],
+            &self.overlays,
+            &HashMap::new(),
+            &mut HashMap::new(),
+        );
+        let graph = SymbolGraph::build(&self.model, &summaries, &self.su_stacks);
+        let count = graph.nodes.len();
+        self.browse.insert(path, graph);
+        Ok(count)
+    }
+
+    pub fn graph_for(&self, id: &str) -> &SymbolGraph {
+        if self.graph.nodes.contains_key(id) {
+            return &self.graph;
+        }
+        self.browse
+            .values()
+            .find(|g| g.nodes.contains_key(id))
+            .unwrap_or(&self.graph)
+    }
+
     pub fn did_change_file(
         &mut self,
         file_path: &str,
         content_override: Option<&str>,
     ) -> Result<(usize, u64), String> {
         let started = Instant::now();
-        let abs_raw = {
-            let p = Path::new(file_path);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                self.model.root_dir.join(p)
+        self.last_change_fast_patched = false;
+        self.clang=Default::default();
+        let abs = self.absolute(file_path);
+        let rel = translation_unit::relative(&self.model.root_dir, &abs);
+        let text = match content_override {
+            Some(c) => {
+                self.overlays.insert(abs.clone(), c.to_string());
+                c.to_string()
+            }
+            None => {
+                self.overlays.remove(&abs);
+                read_text_auto(&abs).ok_or_else(|| format!("Cannot read file: {file_path}"))?
             }
         };
-        let abs = fs::canonicalize(&abs_raw).unwrap_or(abs_raw);
-        let rel = to_workspace_rel(&self.model.root_dir, &abs);
-        let text = match content_override {
-            Some(c) => c.to_string(),
-            None => read_text_auto(&abs).ok_or_else(|| format!("Cannot read file: {}", file_path))?,
-        };
-        let (mtime_ns, file_size) = file_mtime_and_size(&abs);
-        let chash = blake3_bytes(text.as_bytes());
-
-        // Fast short-circuit if file content did not actually change (e.g. repeated Ctrl+S)
-        if let Some(prev) = self.summaries.get_mut(&rel) {
-            if prev.content_hash == chash {
-                prev.mtime_ns = mtime_ns;
-                prev.file_size = file_size;
+        let affected: HashSet<_> = self
+            .summaries
+            .values()
+            .filter(|s| s.abs_path == abs)
+            .flat_map(|s| s.contexts.iter().cloned())
+            .collect();
+        if affected.is_empty() {
+            let count = self.index_for_browsing(abs)?;
+            return Ok((count, started.elapsed().as_millis() as u64));
+        }
+        if let Some(prev) = self.summaries.get(&rel) {
+            if prev.content_hash == blake3_bytes(text.as_bytes()) {
                 self.last_change_fast_patched = true;
                 return Ok((prev.functions.len(), started.elapsed().as_millis() as u64));
             }
         }
-
-        let active_defines: Vec<(String, Option<String>)> = self
-            .model
-            .active_target()
-            .map(|t| t.defines.clone())
-            .unwrap_or_default();
-        let mut effective_defines: HashMap<String, Option<String>> =
-            active_defines.iter().cloned().collect();
-        let strict_macros = !effective_defines.is_empty();
-        // Keep `*conf*`/`*cfg*` header defines consistent with cold-start BFS
-        // (skip `rel` itself so a config header never self-prunes `#ifndef` defaults/guards).
-        for (h_rel, h_sum) in &self.summaries {
-            if h_rel != &rel && is_header_path(h_rel) && is_config_header_name(h_rel) {
-                merge_non_guard_defines(&mut effective_defines, &h_sum.all_defines);
+        let units: Vec<_> = translation_unit::contexts(&self.model)
+            .into_iter()
+            .filter(|ctx| affected.contains(&ctx.fingerprint()))
+            .collect();
+        let mut previous = HashMap::new();
+        let mut detached = Vec::new();
+        for (key, summary) in &mut self.summaries {
+            summary.contexts.retain(|id| !affected.contains(id));
+            if summary.contexts.is_empty() {
+                detached.push(key.clone());
             }
         }
-
-        // Pull in any newly `#include`d headers that are not yet indexed in `self.summaries`
-        let include_dirs: Vec<PathBuf> = self
-            .model
-            .active_target()
-            .map(|t| t.include_dirs.clone())
-            .unwrap_or_default();
-        let mut inc_resolve_cache: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
-        let mut newly_indexed_headers: Vec<(String, FileSymbolSummary)> = Vec::new();
-        let mut extra_consts = self.graph.const_map.clone();
-        let mut extra_var_types = self.graph.var_types.clone();
-
-        let (initial_incs, _) =
-            extract_active_includes(&text, &effective_defines, strict_macros, false);
-        let mut pending_hdrs: VecDeque<PathBuf> = VecDeque::new();
-        let mut seen_new_keys: HashSet<String> = HashSet::new();
-        for inc in initial_incs {
-            if let Some(resolved) =
-                resolve_include_path(&abs, &inc, &include_dirs, &self.model.root_dir, &mut inc_resolve_cache)
-            {
-                let h_rel = to_workspace_rel(&self.model.root_dir, &resolved);
-                if !self.summaries.contains_key(&h_rel) && seen_new_keys.insert(path_dedup_key(&resolved)) {
-                    pending_hdrs.push_back(resolved);
-                }
+        for key in detached {
+            if let Some(summary) = self.summaries.remove(&key) {
+                previous.insert(key, summary);
             }
         }
-
-        while let Some(h_abs) = pending_hdrs.pop_front() {
-            if newly_indexed_headers.len() >= 256 {
-                break;
-            }
-            let h_rel = to_workspace_rel(&self.model.root_dir, &h_abs);
-            if self.summaries.contains_key(&h_rel) {
-                continue;
-            }
-            let Some(h_text) = read_text_auto(&h_abs) else {
-                continue;
-            };
-            let (h_mt, h_sz) = file_mtime_and_size(&h_abs);
-            let h_chash = blake3_bytes(h_text.as_bytes());
-            let h_sum = parse_file_summary(
-                &h_rel,
-                &h_abs,
-                &h_text,
-                h_mt,
-                h_sz,
-                h_chash,
-                &effective_defines,
-                strict_macros,
-                &extra_consts,
-                &extra_var_types,
-            );
-            if is_header_path(&h_rel) && is_config_header_name(&h_rel) {
-                merge_non_guard_defines(&mut effective_defines, &h_sum.all_defines);
-            }
-            for (k, v) in &h_sum.const_macros {
-                extra_consts.entry(k.clone()).or_insert(*v);
-            }
-            for g in &h_sum.globals {
-                if !g.base_type.is_empty() {
-                    extra_var_types
-                        .entry(g.name.clone())
-                        .or_insert_with(|| g.base_type.clone());
-                }
-            }
-            for sub_inc in &h_sum.includes {
-                if let Some(resolved) = resolve_include_path(
-                    &h_abs,
-                    sub_inc,
-                    &include_dirs,
-                    &self.model.root_dir,
-                    &mut inc_resolve_cache,
-                ) {
-                    let sub_rel = to_workspace_rel(&self.model.root_dir, &resolved);
-                    if !self.summaries.contains_key(&sub_rel)
-                        && seen_new_keys.insert(path_dedup_key(&resolved))
-                    {
-                        pending_hdrs.push_back(resolved);
-                    }
-                }
-            }
-            self.summaries.insert(h_rel.clone(), h_sum.clone());
-            newly_indexed_headers.push((h_rel, h_sum));
-        }
-
-        let sum = parse_file_summary(
-            &rel,
-            &abs,
-            &text,
-            mtime_ns,
-            file_size,
-            chash,
-            &effective_defines,
-            strict_macros,
-            &extra_consts,
-            &extra_var_types,
+        let (updated, _) = translation_unit::index(
+            &self.model,
+            &units,
+            &self.overlays,
+            &previous,
+            &mut self.summaries,
         );
-        let updated_symbols = sum.functions.len();
-        let old_sum = self.summaries.insert(rel.clone(), sum.clone());
-
-        let patched = if newly_indexed_headers.is_empty() {
-            if let Some(ref prev) = old_sum {
-                self.graph
-                    .try_patch_single_file(&rel, prev, &sum, &self.su_stacks, &self.summaries)
-            } else {
-                false
+        let count = updated
+            .values()
+            .filter(|s| s.abs_path == abs)
+            .map(|s| s.functions.len())
+            .sum();
+        let only_body = units.len() == 1
+            && units[0].source == abs
+            && previous.len() == updated.len()
+            && previous.iter().all(|(key, old)| {
+                key == &rel
+                    || updated
+                        .get(key)
+                        .is_some_and(|new| old.parse_hash == new.parse_hash)
+            });
+        for (key, summary) in updated {
+            if self.overlays.is_empty()
+                && previous.get(&key).is_none_or(|s| {
+                    s.parse_hash != summary.parse_hash || s.content_hash != summary.content_hash
+                })
+            {
+                self.cache_writer.schedule_dirty(
+                    &self.cache_dir,
+                    self.cache_hash,
+                    key.clone(),
+                    summary.clone(),
+                );
             }
-        } else {
-            false
-        };
-
-        self.last_change_fast_patched = patched;
-        if !patched {
+            self.summaries.insert(key, summary);
+        }
+        self.browse.clear();
+        if only_body {
+            if let (Some(old), Some(new)) = (previous.get(&rel), self.summaries.get(&rel)) {
+                self.last_change_fast_patched = self.graph.try_patch_single_file(
+                    &rel,
+                    old,
+                    new,
+                    &self.su_stacks,
+                    &self.summaries,
+                );
+            }
+        }
+        if !self.last_change_fast_patched {
             self.graph = SymbolGraph::build(&self.model, &self.summaries, &self.su_stacks);
         }
+        Ok((count, started.elapsed().as_millis() as u64))
+    }
 
-        if content_override.is_none() {
-            let def_hash = hash_defines(&active_defines);
-            for (h_rel, h_sum) in newly_indexed_headers {
-                self.cache_writer
-                    .schedule_dirty(&self.cache_dir, def_hash, h_rel, h_sum);
+    /// Explicit membership wins over a parent folder's compilation database.
+    pub fn select_file_target(&mut self, file: &str) -> Result<Option<IndexReadyPayload>, String> {
+        let path = self.absolute(file);
+        if let Some(index) = crate::build_context::select(&self.model, &path) {
+            if index != self.model.active_target_index {
+                let name = self.model.targets[index].name.clone();
+                return self.switch_target(&name).map(Some);
             }
-            self.cache_writer
-                .schedule_dirty(&self.cache_dir, def_hash, rel, sum);
         }
-
-        Ok((updated_symbols, started.elapsed().as_millis() as u64))
+        Ok(None)
     }
 
     pub fn switch_target(&mut self, target_name: &str) -> Result<IndexReadyPayload, String> {
@@ -710,12 +365,17 @@ impl WorkspaceEngine {
             .iter()
             .position(|t| t.name == target_name)
             .ok_or_else(|| format!("Target not found: {}", target_name))?;
-        self.model.active_target_index = idx;
-
-        let cache_dir = self.cache_dir.clone();
+        crate::build_context::activate(&mut self.model,idx);
+        let cache_dir = self.cache_root.clone();
         let model = self.model.clone();
         let (new_engine, mut payload) = Self::build_from_model(model, cache_dir, |_| {});
+        let overlays=std::mem::take(&mut self.overlays);
         *self = new_engine;
+        for (path, text) in overlays {
+            if self.summaries.values().any(|s|s.abs_path == path) {
+                self.did_change_file(&normalize_slash(&path),Some(&text))?;
+            } else { self.overlays.insert(path,text); }
+        }
         payload.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(payload)
     }
@@ -733,7 +393,17 @@ impl WorkspaceEngine {
         line_1based: usize,
         col_0based: usize,
     ) -> CursorResolveResponse {
-        self.graph.resolve_at_cursor(file_path, line_1based, col_0based)
+        self.browse
+            .get(&self.absolute(file_path))
+            .unwrap_or(&self.graph)
+            .resolve_at_cursor(file_path, line_1based, col_0based)
+    }
+
+    pub fn call_sites(&self, caller: &str) -> Option<&[crate::types::CallSite]> {
+        self.graph_for(caller)
+            .call_sites
+            .get(caller)
+            .map(Vec::as_slice)
     }
 
     pub fn get_butterfly_slice(
@@ -744,7 +414,7 @@ impl WorkspaceEngine {
         max_nodes_per_side: usize,
         include_bind_edges: bool,
     ) -> Option<ButterflySliceResponse> {
-        self.graph.get_butterfly_slice(
+        self.graph_for(center_symbol_id).get_butterfly_slice(
             center_symbol_id,
             upstream_depth,
             downstream_depth,
@@ -766,7 +436,7 @@ impl WorkspaceEngine {
     ) -> Result<FeatureChainResponse, String> {
         let extra_su = su_text.map(parse_su_text).unwrap_or_default();
         build_feature_chain(
-            &self.graph,
+            self.graph_for(root_symbol_id),
             &self.model,
             root_symbol_id,
             max_depth,
@@ -792,7 +462,10 @@ impl WorkspaceEngine {
     }
 
     pub fn codelens_for_file(&self, file_path: &str) -> Vec<CodeLensItemDto> {
-        self.graph.codelens_for_file(file_path)
+        self.browse
+            .get(&self.absolute(file_path))
+            .unwrap_or(&self.graph)
+            .codelens_for_file(file_path)
     }
 
     pub fn search_symbols(&self, query: &str, limit: usize) -> Vec<SymbolNodeDto> {
@@ -818,177 +491,11 @@ impl WorkspaceEngine {
             })
             .collect();
         hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
-        hits.into_iter().take(limit).map(|(n, _)| n.clone()).collect()
+        hits.into_iter()
+            .take(limit)
+            .map(|(n, _)| n.clone())
+            .collect()
     }
-
-    pub fn get_function_xray(&self, symbol_id: &str) -> Result<FunctionXRayResponse, String> {
-        let node = self
-            .graph
-            .nodes
-            .get(symbol_id)
-            .ok_or_else(|| format!("未找到符号: {}", symbol_id))?;
-        if node.is_external || node.abs_path.is_empty() {
-            return Err(format!("符号 {}() 为外部声明或无本地源码，无法进行逻辑透视", node.name));
-        }
-        let active_defines: Vec<(String, Option<String>)> = self
-            .model
-            .active_target()
-            .map(|t| t.defines.clone())
-            .unwrap_or_default();
-        let mut defines_map: HashMap<String, Option<String>> = active_defines.into_iter().collect();
-        let strict_macros = !defines_map.is_empty();
-        for (h_rel, h_sum) in &self.summaries {
-            if h_rel != &node.file && is_header_path(h_rel) && is_config_header_name(h_rel) {
-                merge_non_guard_defines(&mut defines_map, &h_sum.all_defines);
-            }
-        }
-
-        analyze_function_xray(
-            &node.id,
-            &node.name,
-            &node.signature,
-            &node.file,
-            Path::new(&node.abs_path),
-            node.line_start,
-            node.line_end,
-            &defines_map,
-            strict_macros,
-        )
-    }
-
-    pub fn get_architecture_overview(&self) -> ArchitectureOverviewResponse {
-        build_architecture_overview(&self.graph, &self.model)
-    }
-
-    pub fn get_focused_flow(
-        &self,
-        kind: &str,
-        symbol_id: Option<&str>,
-        source_module_id: Option<&str>,
-        target_module_id: Option<&str>,
-        expanded_ids: &[String],
-        include_indirect: bool,
-    ) -> Result<FocusedFlowResponse, String> {
-        build_focused_flow(
-            &self.graph,
-            kind,
-            symbol_id,
-            source_module_id,
-            target_module_id,
-            expanded_ids,
-            include_indirect,
-        )
-    }
-}
-
-fn path_dedup_key(p: &Path) -> String {
-    let norm = normalize_slash(p);
-    #[cfg(windows)]
-    {
-        norm.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        norm
-    }
-}
-
-fn to_workspace_rel(root_dir: &Path, abs: &Path) -> String {
-    if let Ok(sub) = abs.strip_prefix(root_dir) {
-        normalize_slash(sub)
-    } else {
-        normalize_slash(abs)
-    }
-}
-
-fn is_header_path(rel: &str) -> bool {
-    let low = rel.to_ascii_lowercase();
-    low.ends_with(".h")
-        || low.ends_with(".hpp")
-        || low.ends_with(".hh")
-        || low.ends_with(".hxx")
-}
-
-fn is_config_header_name(rel: &str) -> bool {
-    let fname = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    fname.contains("conf") || fname.contains("cfg")
-}
-
-fn merge_non_guard_defines(
-    dst: &mut HashMap<String, Option<String>>,
-    src: &HashMap<String, Option<String>>,
-) {
-    for (k, v) in src {
-        let up = k.to_ascii_uppercase();
-        if v.is_none()
-            && (up.ends_with("_H") || up.ends_with("_H_") || up.ends_with("_H__") || up.ends_with("_HPP"))
-        {
-            continue;
-        }
-        dst.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-}
-
-fn resolve_include_path(
-    from_abs: &Path,
-    inc: &str,
-    include_dirs: &[PathBuf],
-    root_dir: &Path,
-    cache: &mut HashMap<(String, String), Option<PathBuf>>,
-) -> Option<PathBuf> {
-    let inc_clean = inc.trim().replace('\\', "/");
-    if inc_clean.is_empty() {
-        return None;
-    }
-
-    // 1. Relative to current file's parent directory
-    if let Some(parent) = from_abs.parent() {
-        let pkey = (path_dedup_key(parent), inc_clean.clone());
-        if let Some(cached) = cache.get(&pkey) {
-            if cached.is_some() {
-                return cached.clone();
-            }
-        } else {
-            let cand = parent.join(&inc_clean);
-            let res = if cand.is_file() {
-                Some(fs::canonicalize(&cand).unwrap_or(cand))
-            } else {
-                None
-            };
-            cache.insert(pkey, res.clone());
-            if res.is_some() {
-                return res;
-            }
-        }
-    }
-
-    // 2. Active target's ordered `include_dirs` (and workspace root fallback), cached globally
-    let gkey = (String::new(), inc_clean.clone());
-    if let Some(cached) = cache.get(&gkey) {
-        return cached.clone();
-    }
-
-    for idir in include_dirs {
-        let cand = idir.join(&inc_clean);
-        if cand.is_file() {
-            let res = Some(fs::canonicalize(&cand).unwrap_or(cand));
-            cache.insert(gkey, res.clone());
-            return res;
-        }
-    }
-
-    let root_cand = root_dir.join(&inc_clean);
-    let res = if root_cand.is_file() {
-        Some(fs::canonicalize(&root_cand).unwrap_or(root_cand))
-    } else {
-        None
-    };
-    cache.insert(gkey, res.clone());
-    res
 }
 
 #[cfg(test)]

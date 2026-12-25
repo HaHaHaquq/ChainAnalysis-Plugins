@@ -1,5 +1,5 @@
 use crate::types::{
-    BuildTarget, CompilerFlavor, DomainProfile, ProjectSourceKind, WorkspaceProjectModel,
+    BuildTarget, CompileContext, CompilerFlavor, DomainProfile, ProjectSourceKind, WorkspaceProjectModel,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -134,11 +134,9 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
     let (msp_bytes, msp_source) = detect_linker_or_startup_stack(&root_canon);
 
     // 1. Existing compile_commands.json (no full workspace WalkDir needed)
-    if let Some(cdb_path) = find_compile_commands_json(&root_canon) {
-        if let Some(mut model) = parse_compile_commands_json(&root_canon, &cdb_path) {
-            attach_msp_info(&mut model, msp_bytes, msp_source);
-            return model;
-        }
+    if let Some(mut model) = crate::build_context::discover(&root_canon) {
+        attach_msp_info(&mut model, msp_bytes, msp_source);
+        return model;
     }
 
     // 2. Linux Kernel Kbuild / Makefile + .config
@@ -220,6 +218,7 @@ pub fn discover_project_model(root_path: &Path) -> WorkspaceProjectModel {
         domain_profile: domain,
         source_kind: ProjectSourceKind::IncludeInferred,
         targets: vec![BuildTarget {
+            compile_contexts: Vec::new(),
             name: "Auto-Inferred (#include)".to_string(),
             project_file: None,
             compiler_flavor: CompilerFlavor::Unknown,
@@ -252,6 +251,30 @@ fn attach_msp_info(
 }
 
 /// Synthesize a standard `compile_commands.json` into `out_dir` without touching the user repository.
+impl BuildTarget {
+    pub fn context_for(&self, path: &Path, root: &Path) -> CompileContext {
+        CompileContext {
+            source: path.to_owned(),
+            target: self.name.clone(),
+            directory: root.to_owned(),
+            include_dirs: self.include_dirs.clone(),
+            defines: self.defines.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn contexts(&self, root: &Path) -> Vec<CompileContext> {
+        if self.compile_contexts.is_empty() {
+            self.sources
+                .iter()
+                .map(|p| self.context_for(p, root))
+                .collect()
+        } else {
+            self.compile_contexts.clone()
+        }
+    }
+}
+
 pub fn synthesize_compile_commands(
     model: &WorkspaceProjectModel,
     target_idx: Option<usize>,
@@ -262,7 +285,6 @@ pub fn synthesize_compile_commands(
         .or_else(|| model.active_target())
         .ok_or_else(|| "No active build target".to_string())?;
 
-    let dir_str = normalize_slash(&model.root_dir);
     let compiler = match target.compiler_flavor {
         CompilerFlavor::Clang | CompilerFlavor::Armclang => "clang",
         CompilerFlavor::IarRl78 => "rl78-elf-gcc",
@@ -332,7 +354,13 @@ pub fn synthesize_compile_commands(
     }
 
     let mut entries = Vec::with_capacity(target.sources.len());
-    for src in &target.sources {
+    for ctx in target.contexts(&model.root_dir) {
+        let src = &ctx.source;
+        let dir_str = normalize_slash(&ctx.directory);
+        if !ctx.arguments.is_empty() {
+            entries.push(json!({"directory":dir_str, "file":normalize_slash(src), "arguments":ctx.arguments}));
+            continue;
+        }
         let ext = src
             .extension()
             .and_then(|s| s.to_str())
@@ -347,10 +375,28 @@ pub fn synthesize_compile_commands(
         args.push("-c".to_string());
         args.push(file_str.clone());
         args.extend(shims.iter().cloned());
-        for inc in &target.include_dirs {
+        for inc in &ctx.include_dirs {
             args.push(format!("-I{}", normalize_slash(inc)));
         }
-        for (k, v) in &target.defines {
+        for dir in &ctx.quote_dirs {
+            args.push(format!("-iquote{}", normalize_slash(dir)));
+        }
+        for dir in &ctx.system_dirs {
+            args.push(format!("-isystem{}", normalize_slash(dir)));
+        }
+        for undef in &ctx.undefines {
+            args.push(format!("-U{undef}"));
+        }
+        for inc in &ctx.forced_includes {
+            args.extend(["-include".into(), inc.clone()]);
+        }
+        if let Some(lang) = &ctx.language {
+            args.extend(["-x".into(), lang.clone()]);
+        }
+        if let Some(target) = &ctx.toolchain_target {
+            args.push(format!("--target={target}"));
+        }
+        for (k, v) in &ctx.defines {
             if let Some(val) = v {
                 args.push(format!("-D{}={}", k, val));
             } else {
@@ -359,7 +405,13 @@ pub fn synthesize_compile_commands(
         }
         let cmd = args
             .iter()
-            .map(|a| if a.contains(' ') { format!("\"{}\"", a) } else { a.clone() })
+            .map(|a| {
+                if a.contains(' ') {
+                    format!("\"{}\"", a)
+                } else {
+                    a.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -375,7 +427,8 @@ pub fn synthesize_compile_commands(
     let cdb_path = out_dir.join("compile_commands.json");
     let text = serde_json::to_string_pretty(&Value::Array(entries))
         .map_err(|e| format!("Failed to serialize compile_commands.json: {}", e))?;
-    fs::write(&cdb_path, text).map_err(|e| format!("Failed to write compile_commands.json: {}", e))?;
+    fs::write(&cdb_path, text)
+        .map_err(|e| format!("Failed to write compile_commands.json: {}", e))?;
     Ok(cdb_path)
 }
 
@@ -440,7 +493,7 @@ pub fn infer_include_dirs_from_sources(
     ranked.into_iter().map(|(p, _)| p).collect()
 }
 
-fn infer_domain_from_paths_and_files(
+pub(crate) fn infer_domain_from_paths_and_files(
     root: &Path,
     sources: &[PathBuf],
     headers: &[PathBuf],
@@ -491,25 +544,6 @@ fn infer_domain_from_paths_and_files(
 // ============================================================================
 // 1. compile_commands.json
 // ============================================================================
-
-fn find_compile_commands_json(root: &Path) -> Option<PathBuf> {
-    for rel in [
-        "compile_commands.json",
-        "build/compile_commands.json",
-        "out/compile_commands.json",
-        "Debug/compile_commands.json",
-        "Release/compile_commands.json",
-        "cmake-build-debug/compile_commands.json",
-        "cmake-build-release/compile_commands.json",
-        ".vscode/compile_commands.json",
-    ] {
-        let p = root.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
 
 fn shell_split(cmd: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -604,10 +638,59 @@ fn parse_define_token(raw: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-fn parse_compile_commands_json(
-    root: &Path,
-    cdb_path: &Path,
-) -> Option<WorkspaceProjectModel> {
+fn apply_options(ctx: &mut CompileContext, args: &[String]) {
+    let mut it = args.iter();
+    while let Some(token) = it.next() {
+        let Some(flag) = [
+            "-isystem",
+            "-iquote",
+            "-include",
+            "--target=",
+            "--target",
+            "-target",
+            "-x",
+            "-I",
+            "-D",
+            "-U",
+        ]
+        .into_iter()
+        .find(|flag| token.starts_with(flag)) else {
+            continue;
+        };
+        let mut value = &token[flag.len()..];
+        if value.is_empty() {
+            let Some(next) = it.next() else { break };
+            value = next;
+        }
+        match flag {
+            "-D" => {
+                if let Some((name, val)) = parse_define_token(value) {
+                    ctx.undefines.retain(|k| k != &name);
+                    ctx.defines.retain(|(k, _)| k != &name);
+                    ctx.defines.push((name, val));
+                }
+            }
+            "-U" => {
+                ctx.defines.retain(|(k, _)| k != value);
+                ctx.undefines.push(value.into());
+            }
+            "-x" => ctx.language = Some(value.into()),
+            "-target" | "--target" | "--target=" => ctx.toolchain_target = Some(value.into()),
+            "-include" => ctx.forced_includes.push(value.into()),
+            _ => {
+                if let Some(path) = resolve_existing_path(&ctx.directory, value) {
+                    match flag {
+                        "-iquote" => ctx.quote_dirs.push(path),
+                        "-isystem" => ctx.system_dirs.push(path),
+                        _ => ctx.include_dirs.push(path),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_compile_commands_json(root: &Path, cdb_path: &Path) -> Option<WorkspaceProjectModel> {
     let text = read_text_auto(cdb_path)?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let arr = val.as_array()?;
@@ -623,38 +706,41 @@ fn parse_compile_commands_json(
     let mut seen_def = HashSet::new();
     let mut flavor = CompilerFlavor::Unknown;
     let mut arch_bits = 64u8;
+    let mut compile_contexts = Vec::new();
+    let mut seen_contexts = HashSet::new();
 
     for item in arr {
         let dir_str = item.get("directory").and_then(|v| v.as_str()).unwrap_or("");
-        let base_dir = if !dir_str.is_empty() {
-            PathBuf::from(dir_str)
-        } else {
-            root.to_path_buf()
+        let base_dir = cdb_path.parent().unwrap_or(root).join(dir_str);
+        let base_dir = fs::canonicalize(&base_dir).unwrap_or(base_dir);
+        let Some(source) = item
+            .get("file")
+            .and_then(Value::as_str)
+            .and_then(|file| resolve_existing_path(&base_dir, file))
+        else {
+            continue;
         };
-
-        if let Some(fstr) = item.get("file").and_then(|v| v.as_str()) {
-            if let Some(p) = resolve_existing_path(&base_dir, fstr) {
-                let is_c_cpp = p
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(is_source_ext)
-                    .unwrap_or(false);
-                if is_c_cpp && seen_src.insert(p.clone()) {
-                    sources.push(p);
-                }
-            }
+        if !source
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_source_ext)
+        {
+            continue;
+        }
+        if seen_src.insert(source.clone()) {
+            sources.push(source.clone());
         }
 
-        let tokens: Vec<String> = if let Some(args) = item.get("arguments").and_then(|v| v.as_array())
-        {
-            args.iter()
-                .filter_map(|a| a.as_str().map(|s| s.to_string()))
-                .collect()
-        } else if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
-            shell_split(cmd)
-        } else {
-            Vec::new()
-        };
+        let tokens: Vec<String> =
+            if let Some(args) = item.get("arguments").and_then(|v| v.as_array()) {
+                args.iter()
+                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                    .collect()
+            } else if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+                shell_split(cmd)
+            } else {
+                Vec::new()
+            };
 
         if flavor == CompilerFlavor::Unknown {
             if let Some(first) = tokens.first() {
@@ -664,45 +750,31 @@ fn parse_compile_commands_json(
             }
         }
 
-        let mut i = 0;
-        while i < tokens.len() {
-            let tok = &tokens[i];
-            if tok == "-I" || tok == "-isystem" || tok == "-iquote" {
-                if let Some(next) = tokens.get(i + 1) {
-                    if let Some(p) = resolve_existing_path(&base_dir, next) {
-                        if p.is_dir() && seen_inc.insert(p.clone()) {
-                            include_dirs.push(p);
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-            } else if let Some(rest) = tok.strip_prefix("-I").or_else(|| tok.strip_prefix("-isystem")) {
-                if !rest.is_empty() {
-                    if let Some(p) = resolve_existing_path(&base_dir, rest) {
-                        if p.is_dir() && seen_inc.insert(p.clone()) {
-                            include_dirs.push(p);
-                        }
-                    }
-                }
-            } else if tok == "-D" {
-                if let Some(next) = tokens.get(i + 1) {
-                    if let Some((k, v)) = parse_define_token(next) {
-                        if seen_def.insert(k.clone()) {
-                            defines.push((k, v));
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-            } else if let Some(rest) = tok.strip_prefix("-D") {
-                if let Some((k, v)) = parse_define_token(rest) {
-                    if seen_def.insert(k.clone()) {
-                        defines.push((k, v));
-                    }
-                }
+        let mut ctx = CompileContext {
+            target: "compile_commands.json".into(),
+            source,
+            directory: base_dir,
+            ..Default::default()
+        };
+        apply_options(&mut ctx, &tokens);
+        ctx.arguments = tokens;
+        for path in ctx
+            .quote_dirs
+            .iter()
+            .chain(&ctx.include_dirs)
+            .chain(&ctx.system_dirs)
+        {
+            if seen_inc.insert(path.clone()) {
+                include_dirs.push(path.clone());
             }
-            i += 1;
+        }
+        for (k, v) in &ctx.defines {
+            if seen_def.insert(k.clone()) {
+                defines.push((k.clone(), v.clone()));
+            }
+        }
+        if seen_contexts.insert(ctx.fingerprint()) {
+            compile_contexts.push(ctx);
         }
     }
 
@@ -716,7 +788,9 @@ fn parse_compile_commands_json(
             .any(|p| normalize_slash(p).contains("include/linux"));
     let domain = if is_kernel {
         DomainProfile::LinuxKernel
-    } else if arch_bits == 32 || flavor == CompilerFlavor::Armcc || flavor == CompilerFlavor::Armclang
+    } else if arch_bits == 32
+        || flavor == CompilerFlavor::Armcc
+        || flavor == CompilerFlavor::Armclang
     {
         DomainProfile::EmbeddedMcu
     } else {
@@ -728,6 +802,7 @@ fn parse_compile_commands_json(
         domain_profile: domain,
         source_kind: ProjectSourceKind::CompileCommands,
         targets: vec![BuildTarget {
+            compile_contexts,
             name: "compile_commands.json".to_string(),
             project_file: Some(cdb_path.to_path_buf()),
             compiler_flavor: flavor,
@@ -961,6 +1036,7 @@ fn try_parse_linux_kbuild(
         domain_profile: DomainProfile::LinuxKernel,
         source_kind: ProjectSourceKind::LinuxKbuild,
         targets: vec![BuildTarget {
+            compile_contexts: Vec::new(),
             name: if has_dot_config { "Kbuild (.config)" } else { "Kbuild (All Modules)" }.to_string(),
             project_file: Some(kbuild_file),
             compiler_flavor: CompilerFlavor::KernelGcc,
@@ -1064,10 +1140,40 @@ fn is_keil_excluded(option_parent: roxmltree::Node, option_tag: &str) -> bool {
     false
 }
 
-fn parse_keil_uvproj(
-    root: &Path,
-    proj_file: &Path,
-) -> Option<WorkspaceProjectModel> {
+fn apply_keil_options(ctx: &mut CompileContext, node: roxmltree::Node, tag: &str) {
+    let Some(scope) = find_descendant(node, &[tag]) else {
+        return;
+    };
+    for controls in scope.descendants().filter(|n| {
+        n.has_tag_name("VariousControls") && n.parent().is_some_and(|p| p.has_tag_name("Cads"))
+    }) {
+        let mut options = Vec::new();
+        for raw in first_child_text(controls, "IncludePath")
+            .unwrap_or("")
+            .split(';')
+        {
+            if !raw.trim().is_empty() {
+                options.push(format!("-I{}", raw.trim()));
+            }
+        }
+        for (field, flag) in [("Define", "-D"), ("Undefine", "-U")] {
+            for raw in first_child_text(controls, field)
+                .unwrap_or("")
+                .split([',', ';', ' '])
+            {
+                if !raw.trim().is_empty() {
+                    options.push(format!("{flag}{}", raw.trim()));
+                }
+            }
+        }
+        options.extend(shell_split(
+            first_child_text(controls, "MiscControls").unwrap_or(""),
+        ));
+        apply_options(ctx, &options);
+    }
+}
+
+fn parse_keil_uvproj(root: &Path, proj_file: &Path) -> Option<WorkspaceProjectModel> {
     let xml = read_text_auto(proj_file)?;
     let doc = roxmltree::Document::parse(&xml).ok()?;
     let proj_dir = proj_file.parent().unwrap_or(root);
@@ -1084,45 +1190,28 @@ fn parse_keil_uvproj(
             .and_then(|n| n.text())
             .map(str::trim)
             .unwrap_or("0");
-        let pcc = find_descendant(target_node, &["TargetOption", "TargetCommonOption", "pCCUsed"])
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .unwrap_or("");
+        let pcc = find_descendant(
+            target_node,
+            &["TargetOption", "TargetCommonOption", "pCCUsed"],
+        )
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .unwrap_or("");
         let flavor = if uac6 == "1" || pcc.to_ascii_uppercase().contains("ARMCLANG") {
             CompilerFlavor::Armclang
         } else {
             CompilerFlavor::Armcc
         };
 
-        let mut include_dirs = Vec::new();
-        let mut seen_inc = HashSet::new();
-        let mut defines = Vec::new();
-        let mut seen_def = HashSet::new();
-
-        if let Some(vc) = find_descendant(
-            target_node,
-            &["TargetOption", "TargetArmAds", "Cads", "VariousControls"],
-        ) {
-            if let Some(inc_txt) = first_child_text(vc, "IncludePath") {
-                for raw in inc_txt.split(';') {
-                    if let Some(p) = resolve_existing_path(proj_dir, raw) {
-                        if p.is_dir() && seen_inc.insert(p.clone()) {
-                            include_dirs.push(p);
-                        }
-                    }
-                }
-            }
-            if let Some(def_txt) = first_child_text(vc, "Define") {
-                for raw in def_txt.split([',', ';', ' ']) {
-                    if let Some((k, v)) = parse_define_token(raw) {
-                        if seen_def.insert(k.clone()) {
-                            defines.push((k, v));
-                        }
-                    }
-                }
-            }
-        }
-
+        let mut defaults = CompileContext {
+            target: target_name.clone(),
+            directory: proj_dir.to_owned(),
+            ..Default::default()
+        };
+        apply_keil_options(&mut defaults, target_node, "TargetOption");
+        let include_dirs = defaults.include_dirs.clone();
+        let defines = defaults.defines.clone();
+        let mut compile_contexts = Vec::new();
         let mut sources = Vec::new();
         let mut seen_src = HashSet::new();
         let mut headers = Vec::new();
@@ -1136,6 +1225,8 @@ fn parse_keil_uvproj(
                 .filter(|n| n.is_element() && n.tag_name().name() == "Group")
             {
                 let grp_excluded = is_keil_excluded(grp, "GroupOption");
+                let mut group = defaults.clone();
+                apply_keil_options(&mut group, grp, "GroupOption");
                 if let Some(files_node) = find_descendant(grp, &["Files"]) {
                     for fnode in files_node
                         .children()
@@ -1154,6 +1245,10 @@ fn parse_keil_uvproj(
                                         headers.push(p);
                                     }
                                 } else if is_source_ext(ext) && seen_src.insert(p.clone()) {
+                                    let mut ctx = group.clone();
+                                    ctx.source = p.clone();
+                                    apply_keil_options(&mut ctx, fnode, "FileOption");
+                                    compile_contexts.push(ctx);
                                     sources.push(p);
                                 }
                             }
@@ -1165,6 +1260,7 @@ fn parse_keil_uvproj(
 
         if !sources.is_empty() {
             targets.push(BuildTarget {
+                compile_contexts,
                 name: target_name,
                 project_file: Some(proj_file.to_path_buf()),
                 compiler_flavor: flavor,
@@ -1343,6 +1439,7 @@ fn try_parse_iar(root: &Path) -> Option<WorkspaceProjectModel> {
 
         if !sources.is_empty() {
             cfg_targets.push(BuildTarget {
+                compile_contexts: Vec::new(),
                 name: cfg_name.to_string(),
                 project_file: Some(ewp.clone()),
                 compiler_flavor: flavor,
@@ -1498,6 +1595,7 @@ fn parse_eide_yml(
         domain_profile: DomainProfile::EmbeddedMcu,
         source_kind: ProjectSourceKind::EideYml,
         targets: vec![BuildTarget {
+            compile_contexts: Vec::new(),
             name: target_name,
             project_file: Some(eide_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Gcc,
@@ -1615,6 +1713,7 @@ fn parse_cmake_static(
         domain_profile: domain,
         source_kind: ProjectSourceKind::CmakeStatic,
         targets: vec![BuildTarget {
+            compile_contexts: Vec::new(),
             name: "CMake (Static)".to_string(),
             project_file: Some(root.join("CMakeLists.txt")),
             compiler_flavor: CompilerFlavor::Gcc,
@@ -1773,6 +1872,7 @@ fn parse_makefile_static(
         domain_profile: domain,
         source_kind: ProjectSourceKind::MakefileStatic,
         targets: vec![BuildTarget {
+            compile_contexts: Vec::new(),
             name: "Makefile (Static)".to_string(),
             project_file: Some(makefile_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Gcc,
@@ -1838,6 +1938,7 @@ fn parse_cpp_properties(
             }
         }
         targets.push(BuildTarget {
+            compile_contexts: Vec::new(),
             name,
             project_file: Some(props_path.to_path_buf()),
             compiler_flavor: CompilerFlavor::Unknown,

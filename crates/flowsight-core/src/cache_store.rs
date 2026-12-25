@@ -7,9 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CACHE_FORMAT_VERSION: u32 = 3;
-const CACHE_FILENAME: &str = "index_v3.bin";
-const CACHE_TMP_FILENAME: &str = "index_v3.bin.tmp";
+const CACHE_FORMAT_VERSION: u32 = 9;
+const CACHE_FILENAME: &str = "index_v9.bin";
+const CACHE_TMP_FILENAME: &str = "index_v9.bin.tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceCacheBlob {

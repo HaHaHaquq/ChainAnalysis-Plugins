@@ -1,8 +1,8 @@
 {
   "name": "chain-analysis",
-  "displayName": "ChainAnalysis — 嵌入式 C/C++ 调用链、回调与移植工作台",
-  "description": "Zero-build C/C++ live call graph, multi-hop async callback stitching, worst-case stack (WCS) analysis, and porting boundary extractor for VS Code.",
-  "version": "0.8.0",
+  "displayName": "ChainAnalysis — 底软 C/C++ 调用链与执行上下文显微镜",
+  "description": "Zero-build embedded C/C++ live butterfly call graph, interrupt/RTOS/ops-table callback stitching, execution-context & ISR race analysis for VS Code.",
+  "version": "0.8.7",
   "publisher": "ChainAnalysis",
   "license": "MIT",
   "icon": "icon.png",
@@ -63,31 +63,26 @@
       "chainanalysis": [
         {
           "id": "chainanalysis.entriesView",
-          "name": "功能入口与构建目标"
+          "name": "底软执行入口与 Target"
         }
       ],
       "chainanalysis-panel": [
         {
           "type": "webview",
           "id": "chainanalysis.bottomRelationView",
-          "name": "实时调用关系图"
+          "name": "调用链蝴蝶图"
         }
       ]
     },
     "commands": [
       {
         "command": "chainanalysis.toggleLiveRelation",
-        "title": "ChainAnalysis: 切换实时调用关系图 (右侧分屏)",
+        "title": "ChainAnalysis: 切换调用链蝴蝶图 (右侧分屏)",
         "icon": "$(type-hierarchy-sub)"
       },
       {
         "command": "chainanalysis.dockBottom",
-        "title": "ChainAnalysis: 将调用关系图停靠到底部面板"
-      },
-      {
-        "command": "chainanalysis.openStudio",
-        "title": "ChainAnalysis: 打开全景架构与移植工作台",
-        "icon": "$(project)"
+        "title": "ChainAnalysis: 将调用链蝴蝶图停靠到底部面板"
       },
       {
         "command": "chainanalysis.toggleLock",
@@ -114,7 +109,7 @@
       },
       {
         "command": "chainanalysis.openSymbolInGraph",
-        "title": "ChainAnalysis: 在关系图中打开此符号"
+        "title": "ChainAnalysis: 查看函数上下文与调用图"
       },
       {
         "command": "chainanalysis.exportPortingBundle",
@@ -144,11 +139,6 @@
       "editor/context": [
         {
           "command": "chainanalysis.toggleLiveRelation",
-          "when": "editorLangId == c || editorLangId == cpp",
-          "group": "navigation"
-        },
-        {
-          "command": "chainanalysis.openStudio",
           "when": "editorLangId == c || editorLangId == cpp",
           "group": "navigation"
         }

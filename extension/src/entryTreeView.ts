@@ -6,17 +6,30 @@ type TreeNode =
   | { kind: "category"; category: EntryCategory; label: string; entries: FeatureEntryDto[] }
   | { kind: "entry"; entry: FeatureEntryDto };
 
+const CATEGORY_ORDER: EntryCategory[] = [
+  "ISR",
+  "IRQ_WORK_TIMER",
+  "RTOS_TASK",
+  "MAIN_LOOP",
+  "INITCALL",
+  "CMD_TABLE",
+  "DRIVER_OPS",
+  "FILE_OPS",
+  "EXPORT_API",
+  "PUBLIC_API",
+];
+
 const CATEGORY_LABELS: Record<EntryCategory, string> = {
-  INITCALL: "🚀 内核初始化 (Initcall)",
+  ISR: "⚡ 硬件中断 / 向量表 (ISR)",
+  IRQ_WORK_TIMER: "⚡ 中断 / Workqueue / 定时器",
+  RTOS_TASK: "🧵 RTOS 任务线程",
+  MAIN_LOOP: "🚀 启动与主入口 (Reset / main)",
+  INITCALL: "📌 链接段注册 (Initcall / EXPORT)",
+  CMD_TABLE: "📋 表驱动 / 命令分发表",
   DRIVER_OPS: "🔌 驱动操作表 (Driver Ops)",
   FILE_OPS: "📄 文件操作表 (file_operations)",
-  IRQ_WORK_TIMER: "⚡ 中断 / Workqueue / 定时器",
-  EXPORT_API: "📦 导出内核符号 (EXPORT_SYMBOL)",
-  ISR: "⚡ 硬件中断入口 (ISR)",
-  RTOS_TASK: "🔄 RTOS 任务线程",
-  MAIN_LOOP: "🚀 主循环与初始化 (Main & Init)",
-  PUBLIC_API: "📦 模块对外 API",
-  CMD_TABLE: "🎛️ 命令表 / 回调挂载",
+  EXPORT_API: "📦 导出符号 (EXPORT_SYMBOL)",
+  PUBLIC_API: "📦 模块高频接口",
 };
 
 export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
@@ -55,8 +68,8 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     item.iconPath = new vscode.ThemeIcon("symbol-function");
     item.command = {
       command: "chainanalysis.openSymbolInGraph",
-      title: "Open in ChainAnalysis",
-      arguments: [e.entryNodeId, true],
+      title: "Open in ChainAnalysis Butterfly",
+      arguments: [e.entryNodeId],
     };
     return item;
   }
@@ -95,13 +108,16 @@ export class EntryTreeProvider implements vscode.TreeDataProvider<TreeNode> {
         grouped.set(e.category, arr);
       }
 
-      for (const [cat, list] of grouped.entries()) {
-        roots.push({
-          kind: "category",
-          category: cat,
-          label: CATEGORY_LABELS[cat] ?? cat,
-          entries: list,
-        });
+      for (const cat of CATEGORY_ORDER) {
+        const list = grouped.get(cat);
+        if (list && list.length > 0) {
+          roots.push({
+            kind: "category",
+            category: cat,
+            label: CATEGORY_LABELS[cat] ?? cat,
+            entries: list,
+          });
+        }
       }
       return roots;
     }

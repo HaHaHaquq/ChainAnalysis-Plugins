@@ -122,10 +122,18 @@ pub fn eval_pp_expr(
         return Some(num != 0);
     }
 
+    if strict_macros && is_ident(s) { return Some(false); }
     None
 }
 
 pub fn eval_pp_int(tok: &str, defines: &HashMap<String, Option<String>>) -> Option<i64> {
+    eval_pp_int_bounded(tok, defines, 32)
+}
+
+fn eval_pp_int_bounded(tok: &str, defines: &Defines, depth: u8) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
     let t = strip_outer_parens(tok.trim());
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         let clean = hex.trim_end_matches(|c| matches!(c, 'u' | 'U' | 'l' | 'L'));
@@ -138,7 +146,7 @@ pub fn eval_pp_int(tok: &str, defines: &HashMap<String, Option<String>>) -> Opti
     if is_ident(t) {
         if let Some(val_opt) = defines.get(t) {
             return match val_opt {
-                Some(v) => eval_pp_int(v, defines).or(Some(1)),
+                Some(v) => eval_pp_int_bounded(v, defines, depth - 1).or(Some(1)),
                 None => Some(1),
             };
         }
@@ -206,6 +214,27 @@ pub fn prune_inactive_branches(
     known_defines: &HashMap<String, Option<String>>,
     strict_project_macros: bool,
 ) -> PruneResult {
+    preprocess_with_includes(
+        source,
+        &mut known_defines.clone(),
+        &mut HashSet::new(),
+        strict_project_macros,
+        false,
+        &mut |_, _, _, _| {},
+    )
+}
+
+pub(crate) type Defines = HashMap<String, Option<String>>;
+
+/// Let an active include modify the live macro environment at its exact source line.
+pub(crate) fn preprocess_with_includes(
+    source: &str,
+    live_defines: &mut Defines,
+    undefs: &mut HashSet<String>,
+    strict_project_macros: bool,
+    explicit_context: bool,
+    include: &mut dyn FnMut(&str, bool, &mut Defines, &mut HashSet<String>),
+) -> PruneResult {
     // Split preserving exact line count (split('\n') avoids trailing newline ambiguity)
     let raw_lines: Vec<&str> = source.split('\n').collect();
     let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
@@ -214,10 +243,10 @@ pub fn prune_inactive_branches(
     let mut paren_depth: i32 = 0;
     let mut in_block_comment = false;
 
-    let mut live_defines = known_defines.clone();
-    let mut undefs: HashSet<String> = HashSet::new();
-
     let is_strict_macro = |ident: &str| -> bool {
+        if explicit_context {
+            return true;
+        }
         if !strict_project_macros {
             return false;
         }
@@ -323,7 +352,7 @@ pub fn prune_inactive_branches(
             let eval = if !parent_active {
                 Some(false)
             } else {
-                eval_pp_expr(rest, &live_defines, strict_project_macros)
+                eval_pp_expr(rest, live_defines, strict_project_macros)
             };
             let state = match eval {
                 Some(true) => BranchState::Active,
@@ -352,7 +381,7 @@ pub fn prune_inactive_branches(
                 if !top.parent_active || top.taken_any {
                     top.current = BranchState::Inactive;
                 } else {
-                    match eval_pp_expr(rest, &live_defines, strict_project_macros) {
+                    match eval_pp_expr(rest, live_defines, strict_project_macros) {
                         Some(true) => {
                             top.current = BranchState::Active;
                             top.taken_any = true;
@@ -413,7 +442,21 @@ pub fn prune_inactive_branches(
 
         if cur_active {
             if !in_block_comment {
-                if let Some(rest) = strip_pp_directive(trimmed, "define") {
+                if let Some(rest) = trimmed
+                    .strip_prefix('#')
+                    .and_then(|s| s.trim_start().strip_prefix("include"))
+                {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix('"') {
+                        if let Some((path, _)) = rest.split_once('"') {
+                            include(path, true, live_defines, undefs);
+                        }
+                    } else if let Some(rest) = rest.strip_prefix('<') {
+                        if let Some((path, _)) = rest.split_once('>') {
+                            include(path, false, live_defines, undefs);
+                        }
+                    }
+                } else if let Some(rest) = strip_pp_directive(trimmed, "define") {
                     let body = strip_inline_comment(rest).trim();
                     if !body.is_empty() {
                         let name_end = body

@@ -41,17 +41,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   daemon.onReady(async (ready) => {
     latestReady = ready;
+    // Apply target changes before the pending cursor response can install its slice.
+    relationController.setReadyInfo(ready, ready.targetChange);
     statusBar.text = `$(type-hierarchy-sub) ChainAnalysis (${ready.totalSymbols})`;
     statusBar.tooltip = `ChainAnalysis [${ready.domainProfile} · ${ready.sourceKind}] ${ready.totalSymbols} symbols, ${ready.totalEdges} edges (${ready.elapsedMs}ms)`;
 
+    let entries: FeatureEntryDto[] = [];
     try {
       const res = await daemon.request<{ entries: FeatureEntryDto[] }>("entries/list", {}, 3000);
-      entryTree.updateData(ready, res?.entries ?? []);
-    } catch {
-      entryTree.updateData(ready, []);
-    }
+      entries = res?.entries ?? [];
+    } catch { /* Keep the new target even when its entries are unavailable. */ }
+    if (latestReady !== ready) return;
+    entryTree.updateData(ready, entries);
     editorSync.refreshCodeLenses();
-    relationController.setReadyInfo(ready);
   });
 
   const initWorkspace = async (preferredTarget?: string) => {
@@ -73,17 +75,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
-  // Incremental reparse on save (< 5ms)
+  // A project edit can change the set of translation units as well as their flags.
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(async (doc) => {
+      if (/(?:^|\/)(?:compile_commands\.json|[^/]+\.uvprojx?)$/i.test(doc.uri.path)
+          && vscode.workspace.getWorkspaceFolder(doc.uri) === vscode.workspace.workspaceFolders?.[0]) {
+        await initWorkspace(latestReady?.activeTarget);
+        return;
+      }
       if (!["c", "cpp"].includes(doc.languageId)) return;
       try {
         await daemon.request("workspace/didChangeFile", { filePath: doc.uri.fsPath }, 3000);
         editorSync.refreshCodeLenses();
         if (latestReady) {
+          const ready = latestReady;
           const res = await daemon.request<{ entries: FeatureEntryDto[] }>("entries/list", {}, 3000);
-          entryTree.updateData(latestReady, res?.entries ?? []);
-          relationController.setReadyInfo(latestReady);
+          if (latestReady !== ready) return;
+          entryTree.updateData(ready, res?.entries ?? []);
+          relationController.setReadyInfo(ready);
         }
       } catch {
         // ignore
@@ -99,17 +108,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("chainanalysis.dockBottom", () =>
       relationController.dockBottom()
     ),
-    vscode.commands.registerCommand("chainanalysis.openStudio", () =>
-      relationController.openStudioFromCurrent()
-    ),
     vscode.commands.registerCommand("chainanalysis.toggleLock", () =>
       relationController.toggleLock()
     ),
     vscode.commands.registerCommand(
       "chainanalysis.openSymbolInGraph",
-      async (symbolId: string, openStudio = false) => {
+      async (symbolId: string) => {
         if (symbolId) {
-          await relationController.openSymbol(symbolId, openStudio, true);
+          await relationController.openSymbol(symbolId, true);
         }
       }
     ),
@@ -146,20 +152,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         qp.hide();
         if (picked) {
           await editorSync.jumpAndFlash(picked.absPath, picked.lineStart);
-          await relationController.openSymbol(picked.id, false, true);
+          await relationController.openSymbol(picked.id, true);
         }
       });
       qp.show();
     }),
-    vscode.commands.registerCommand("chainanalysis.switchTarget", async () => {
+    vscode.commands.registerCommand("chainanalysis.switchTarget", async (directTarget?: string) => {
       const targets = latestReady?.availableTargets ?? [];
       if (targets.length === 0) {
         vscode.window.showInformationMessage("ChainAnalysis: 当前工程仅有一个默认构建目标。");
         return;
       }
-      const picked = await vscode.window.showQuickPick(targets, {
-        placeHolder: `当前 Target: ${latestReady?.activeTarget}`,
-      });
+      const picked =
+        typeof directTarget === "string" && targets.includes(directTarget)
+          ? directTarget
+          : await vscode.window.showQuickPick(targets, {
+              placeHolder: `当前 Target: ${latestReady?.activeTarget}`,
+            });
       if (picked && picked !== latestReady?.activeTarget) {
         await daemon.request("workspace/switchTarget", { targetName: picked }, 15000);
       }

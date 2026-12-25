@@ -5,9 +5,9 @@ use crate::callback_solver::{
 use crate::preprocessor::eval_const_expr;
 use crate::project_db::normalize_slash;
 use crate::types::{
-    make_symbol_id, ArchLayer, AstDirectCall, ButterflySliceResponse, CodeLensItemDto,
-    CursorResolveResponse, DomainProfile, EdgeKind, EdgeRelationType, EntryCategory,
-    FeatureEntryDto, FileSymbolSummary, FuncSummary, GlobalVarSummary, LocalVarDto,
+    make_symbol_id, ArchLayer, AstDirectCall, ButterflySliceResponse, CallRange, CallSite,
+    CodeLensItemDto, CursorResolveResponse, DomainProfile, EdgeKind, EdgeRelationType,
+    EntryCategory, FeatureEntryDto, FileSymbolSummary, FuncSummary, GlobalVarSummary, LocalVarDto,
     RelationEdgeDto, ResolvedEdge, SymbolNodeDto, TypeDefSummary, WorkspaceProjectModel,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,20 +21,25 @@ pub struct SymbolGraph {
     pub nodes: HashMap<String, SymbolNodeDto>,
     pub func_meta: HashMap<String, FuncSummary>,
     pub edges: HashMap<String, ResolvedEdge>,
+    pub call_sites: HashMap<String, Vec<CallSite>>,
     pub outgoing: HashMap<String, Vec<String>>,
     pub incoming: HashMap<String, Vec<String>>,
     pub file_to_symbols: HashMap<String, Vec<String>>,
     pub file_includes_resolved: HashMap<String, Vec<String>>,
+    pub(crate) file_paths: HashMap<String, String>,
     pub type_map: HashMap<String, TypeDefSummary>,
     pub const_map: HashMap<String, i64>,
     pub globals_by_name: HashMap<String, GlobalVarSummary>,
+    // (file variant, table, field) -> local, immutable initializer target
+    constant_tables: HashMap<(String, String, String), String>,
     pub var_types: HashMap<String, String>,
     pub rtos_task_stacks: HashMap<String, u32>,
     pub su_calibrated_count: usize,
     pub entries: Vec<FeatureEntryDto>,
+    pub exec_context: crate::call_context::ExecContextIndex,
     // Cached resolver indices enabling O(single-file) incremental graph patching
-    name_to_ids: HashMap<String, Vec<String>>,
-    tu_name_lookup: HashMap<(String, String), String>,
+    pub(crate) instances: crate::instance_flow::Index,
+    pub(crate) name_to_ids: HashMap<String, Vec<String>>,
     weak_ids: HashSet<String>,
     active_sources: HashSet<String>,
     header_decls: HashMap<String, HashSet<String>>,
@@ -81,13 +86,17 @@ impl SymbolGraph {
         }
 
         // 2. Build resolved #include graph for Header-Contract disambiguation & porting closure
-        let file_includes_resolved = resolve_include_graph(model, summaries);
+        let file_includes_resolved: HashMap<_, _> = summaries
+            .iter()
+            .map(|(key, sum)| (key.clone(), sum.resolved_includes.clone()))
+            .collect();
 
         // Build header declarations index: header_rel -> set of declared function names
         let mut header_decls: HashMap<String, HashSet<String>> = HashMap::new();
         for (rel, sum) in summaries {
             if sum.is_header {
-                let set: HashSet<String> = sum.declarations.iter().map(|d| d.name.clone()).collect();
+                let set: HashSet<String> =
+                    sum.declarations.iter().map(|d| d.name.clone()).collect();
                 header_decls.insert(rel.clone(), set);
             }
         }
@@ -96,7 +105,6 @@ impl SymbolGraph {
         let mut func_meta: HashMap<String, FuncSummary> = HashMap::new();
         let mut file_to_symbols: HashMap<String, Vec<String>> = HashMap::new();
         let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
-        let mut tu_name_lookup: HashMap<(String, String), String> = HashMap::new();
         let mut weak_ids: HashSet<String> = HashSet::new();
 
         for (rel_file, sum) in summaries {
@@ -106,15 +114,14 @@ impl SymbolGraph {
                     &f.name,
                     &f.qualified_name,
                     f.is_static,
-                    f.class_name.as_deref(),
-                    f.params.len(),
+                    sum.is_cpp,
+                    &f.signature,
                 );
                 if f.is_weak {
                     weak_ids.insert(sid.clone());
                 }
-                tu_name_lookup.insert((rel_file.clone(), f.name.clone()), sid.clone());
                 file_to_symbols
-                    .entry(rel_file.clone())
+                    .entry(f.rel_file.clone())
                     .or_default()
                     .push(sid.clone());
                 name_to_ids
@@ -123,6 +130,19 @@ impl SymbolGraph {
                     .push(sid.clone());
                 func_meta.insert(sid, f.clone());
             }
+        }
+
+        // Use a stable default for cursor queries on files with multiple compiler invocations.
+        for ids in file_to_symbols.values_mut() {
+            ids.sort_by(|a, b| {
+                func_meta[a]
+                    .file_key
+                    .cmp(&func_meta[b].file_key)
+                    .then_with(|| func_meta[a].line_start.cmp(&func_meta[b].line_start))
+            });
+        }
+        for ids in name_to_ids.values_mut() {
+            ids.sort();
         }
 
         // Compute multi-implementation candidates for non-static functions with >1 definition
@@ -157,107 +177,55 @@ impl SymbolGraph {
 
         let transitive_cache: std::cell::RefCell<HashMap<String, HashSet<String>>> =
             std::cell::RefCell::new(HashMap::new());
-        let resolve_cache: std::cell::RefCell<HashMap<(String, String, Option<String>), Option<String>>> =
-            std::cell::RefCell::new(HashMap::new());
+        let resolve_cache: std::cell::RefCell<
+            HashMap<(String, String, Option<String>), Option<String>>,
+        > = std::cell::RefCell::new(HashMap::new());
 
-        let resolve_callee = |caller_file: &str, callee_name: &str, qualifier: Option<&str>| -> Option<String> {
-            // Level 1: TU-local static or same-file function (fast O(1) lookup, no allocation if absent)
-            if qualifier.is_none() {
-                if let Some(local_sid) = tu_name_lookup.get(&(caller_file.to_string(), callee_name.to_string())) {
-                    return Some(local_sid.clone());
+        let resolve_callee =
+            |caller_file: &str, callee_name: &str, qualifier: Option<&str>| -> Option<String> {
+                let cache_key = (
+                    caller_file.to_string(),
+                    callee_name.to_string(),
+                    qualifier.map(|s| s.to_string()),
+                );
+                if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
+                    return cached.clone();
+                }
+
+                let mut cache = transitive_cache.borrow_mut();
+                let headers = cache.entry(caller_file.to_string()).or_insert_with(|| {
+                    collect_transitive_headers(caller_file, &file_includes_resolved)
+                });
+                let computed = resolve_callee_with_headers(
+                    &name_to_ids,
+                    &func_meta,
+                    &active_sources,
+                    &header_decls,
+                    caller_file,
+                    callee_name,
+                    qualifier,
+                    headers,
+                );
+                resolve_cache
+                    .borrow_mut()
+                    .insert(cache_key, computed.clone());
+                computed
+            };
+
+        let mut constant_tables = HashMap::new();
+        for (key, summary) in summaries {
+            for g in summary.globals.iter().filter(|g| g.is_const && !g.is_ptr) {
+                for b in &g.struct_init_bindings {
+                    if let Some(id) = resolve_callee(key, &b.target_fn, None) {
+                        constant_tables.insert((key.clone(), g.name.clone(), b.field.clone()), id);
+                    }
                 }
             }
-
-            let cache_key = (
-                caller_file.to_string(),
-                callee_name.to_string(),
-                qualifier.map(|s| s.to_string()),
-            );
-            if let Some(cached) = resolve_cache.borrow().get(&cache_key) {
-                return cached.clone();
-            }
-
-            let computed = (|| -> Option<String> {
-                let candidates = name_to_ids.get(callee_name)?;
-                let visible: Vec<&String> = candidates
-                    .iter()
-                    .filter(|id| {
-                        let Some(fm) = func_meta_ref.get(*id) else {
-                            return false;
-                        };
-                        if fm.is_static && fm.rel_file != caller_file {
-                            return false;
-                        }
-                        if let Some(q) = qualifier {
-                            if let Some(ref cls) = fm.class_name {
-                                if cls != q && !fm.qualified_name.starts_with(q) {
-                                    return false;
-                                }
-                            }
-                        }
-                        true
-                    })
-                    .collect();
-
-                if visible.is_empty() {
-                    return None;
-                }
-                if visible.len() == 1 {
-                    return Some(visible[0].clone());
-                }
-
-                // Collect transitive #include headers of caller_file once per file (Level 2)
-                let mut tcache = transitive_cache.borrow_mut();
-                let included_headers = tcache
-                    .entry(caller_file.to_string())
-                    .or_insert_with(|| collect_transitive_headers(caller_file, &file_includes_resolved));
-
-                let mut scored: Vec<(&String, i32)> = visible
-                    .into_iter()
-                    .map(|sid| {
-                        let fm = func_meta_ref.get(sid).unwrap();
-                        let mut score = 0i32;
-
-                        if active_sources.contains(&fm.rel_file) {
-                            score += 50;
-                        }
-                        if !fm.is_weak {
-                            score += 40;
-                        }
-                        let cand_stem = Path::new(&fm.rel_file)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("");
-                        for inc_h in included_headers.iter() {
-                            if let Some(decls) = header_decls.get(inc_h) {
-                                if decls.contains(callee_name) {
-                                    score += 60;
-                                    break;
-                                }
-                            }
-                            let h_stem = Path::new(inc_h)
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("");
-                            if !cand_stem.is_empty() && h_stem == cand_stem {
-                                score += 45;
-                            }
-                        }
-                        score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
-                        (sid, score)
-                    })
-                    .collect();
-
-                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                scored.first().map(|(id, _)| (*id).clone())
-            })();
-
-            resolve_cache.borrow_mut().insert(cache_key, computed.clone());
-            computed
-        };
+        }
 
         // 5. Solve callbacks & async flows across MCU / Linux Kernel / C++
         let cb_res = solve_all_callbacks(summaries, &func_meta_ref, &type_map, &resolve_callee);
+        let vector_table_isrs = crate::call_context::scan_startup_vector_handlers(&model.root_dir);
 
         // 6. Build nodes map (including real AST stack bytes & .su calibration)
         let mut nodes: HashMap<String, SymbolNodeDto> = HashMap::new();
@@ -272,11 +240,13 @@ impl SymbolGraph {
                 su_calibrated_count += 1;
             }
 
-            let is_isr = f.is_isr || cb_res.discovered_isr_ids.contains(sid);
+            let is_isr = f.is_isr
+                || cb_res.discovered_isr_ids.contains(sid)
+                || vector_table_isrs.contains_key(&f.name);
             let layer = classify_layer(domain_profile, &f.rel_file, &f.name, f.is_weak, is_isr);
             let brief = synthesize_brief(f, layer, domain_profile);
             let abs_path = summaries
-                .get(&f.rel_file)
+                .get(&f.file_key)
                 .map(|s| normalize_slash(&s.abs_path))
                 .unwrap_or_else(|| normalize_slash(&model.root_dir.join(&f.rel_file)));
 
@@ -301,6 +271,8 @@ impl SymbolGraph {
                     is_weak: f.is_weak,
                     is_callback: layer == ArchLayer::Callback,
                     is_isr,
+                    is_isr_reachable: is_isr,
+                    has_race_risk: false,
                     has_state_machine: f.has_switch,
                     stack_bytes,
                     frame_overhead_bytes: frame_overhead(arch_bits, is_isr),
@@ -341,6 +313,8 @@ impl SymbolGraph {
                     is_weak: false,
                     is_callback: vn.is_callback,
                     is_isr: vn.is_isr,
+                    is_isr_reachable: vn.is_isr,
+                    has_race_risk: false,
                     has_state_machine: false,
                     stack_bytes: 0,
                     frame_overhead_bytes: 0,
@@ -363,7 +337,7 @@ impl SymbolGraph {
         let mut edges: HashMap<String, ResolvedEdge> = HashMap::new();
         let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         let mut incoming: HashMap<String, Vec<String>> = HashMap::new();
-        let mut seen_edge_keys: HashSet<(String, String, u8)> = HashSet::new();
+        let mut call_sites = HashMap::new();
         let mut edge_seq = 1usize;
         let mut pending_edges: Vec<(
             String,
@@ -373,6 +347,7 @@ impl SymbolGraph {
             Option<String>,
             Option<String>,
             Option<usize>,
+            Option<CallRange>,
             Option<String>,
             Option<String>,
             Vec<String>,
@@ -383,9 +358,10 @@ impl SymbolGraph {
         sorted_funcs.sort_by(|a, b| a.0.cmp(b.0));
 
         for (caller_id, f) in sorted_funcs {
+            call_sites.insert(caller_id.clone(), collect_sites(caller_id, f, summaries));
             for call in &f.direct_calls {
                 if let Some(callee_id) =
-                    resolve_callee(&f.rel_file, &call.callee, call.qualifier.as_deref())
+                    resolve_callee(&f.file_key, &call.callee, call.qualifier.as_deref())
                 {
                     let is_wk = weak_ids.contains(&callee_id)
                         || func_meta
@@ -412,6 +388,7 @@ impl SymbolGraph {
                         },
                         None,
                         Some(call.line),
+                        Some(call.range),
                         Some(f.rel_file.clone()),
                         Some(call.expr.clone()),
                         call.conditions.clone(),
@@ -438,6 +415,8 @@ impl SymbolGraph {
                                 is_weak: false,
                                 is_callback: false,
                                 is_isr: false,
+                                is_isr_reachable: false,
+                                has_race_risk: false,
                                 has_state_machine: false,
                                 stack_bytes: if arch_bits == 64 { 32 } else { 16 },
                                 frame_overhead_bytes: 16,
@@ -467,6 +446,7 @@ impl SymbolGraph {
                         None,
                         None,
                         Some(call.line),
+                        Some(call.range),
                         Some(f.rel_file.clone()),
                         Some(call.expr.clone()),
                         call.conditions.clone(),
@@ -485,26 +465,17 @@ impl SymbolGraph {
                 Some(ce.label),
                 ce.registered_at,
                 ce.call_site_line,
+                ce.call_site_range,
                 ce.call_site_file,
                 ce.call_site_expr,
                 ce.conditions,
             ));
         }
 
-        for (src, tgt, kind, rel_type, label, registered_at, line, file, expr, conditions) in
+        for (src, tgt, kind, rel_type, label, registered_at, line, range, file, expr, conditions) in
             pending_edges
         {
-            if src == tgt || !nodes.contains_key(&src) || !nodes.contains_key(&tgt) {
-                continue;
-            }
-            let rt_code = match rel_type {
-                EdgeRelationType::Call => 0,
-                EdgeRelationType::Bind => 1,
-                EdgeRelationType::InvokeCb => 2,
-                EdgeRelationType::WeakHook => 3,
-                EdgeRelationType::VirtualCall => 4,
-            };
-            if !seen_edge_keys.insert((src.clone(), tgt.clone(), rt_code)) {
+            if !nodes.contains_key(&src) || !nodes.contains_key(&tgt) {
                 continue;
             }
             let eid = format!("e_fs_{}", edge_seq);
@@ -522,6 +493,7 @@ impl SymbolGraph {
                     label,
                     registered_at,
                     call_site_line: line,
+                    call_site_range: range,
                     call_site_file: file,
                     call_site_expr: expr,
                     conditions,
@@ -534,8 +506,7 @@ impl SymbolGraph {
             eids.sort_by_key(|eid| {
                 edges
                     .get(eid)
-                    .and_then(|e| e.call_site_line)
-                    .unwrap_or(usize::MAX)
+                    .map(edge_order).unwrap_or((usize::MAX, 0))
             });
         }
 
@@ -551,26 +522,35 @@ impl SymbolGraph {
             root_dir: model.root_dir.clone(),
             nodes,
             func_meta,
+            call_sites,
             edges,
             outgoing,
             incoming,
             file_to_symbols,
             file_includes_resolved,
+            file_paths: summaries.iter().map(|(k, s)| (k.clone(), s.rel_file.clone())).collect(),
             type_map,
             const_map,
             globals_by_name,
+            instances: Default::default(),
+            constant_tables,
             var_types,
             rtos_task_stacks: cb_res.rtos_task_stacks,
             su_calibrated_count,
             entries: Vec::new(),
+            exec_context: Default::default(),
             name_to_ids,
-            tu_name_lookup,
             weak_ids,
             active_sources,
             header_decls,
             next_edge_seq: edge_seq,
         };
 
+        graph.resolve_cpp_members(summaries);
+        graph.instances = crate::instance_flow::Index::build(&graph, summaries);
+        let exec_ctx = crate::call_context::ExecContextIndex::build(&graph, summaries, vector_table_isrs);
+        exec_ctx.apply_node_flags(&mut graph);
+        graph.exec_context = exec_ctx;
         graph.entries = graph.discover_entries(summaries);
         graph
     }
@@ -587,10 +567,11 @@ impl SymbolGraph {
         su_stacks: &HashMap<String, u32>,
         all_summaries: &HashMap<String, FileSymbolSummary>,
     ) -> bool {
-        if old_sum.is_header || new_sum.is_header {
+        if old_sum.is_header || new_sum.is_header || new_sum.is_cpp || old_sum.is_cpp != new_sum.is_cpp {
             return false;
         }
-        if old_sum.includes != new_sum.includes
+        if old_sum.resolved_includes != new_sum.resolved_includes
+            || old_sum.includes != new_sum.includes
             || old_sum.const_macros != new_sum.const_macros
             || old_sum.type_defs != new_sum.type_defs
             || old_sum.globals != new_sum.globals
@@ -602,8 +583,9 @@ impl SymbolGraph {
 
         fn build_fn_map<'a>(
             rel_file: &str,
-            funcs: &'a [FuncSummary],
+            sum: &'a FileSymbolSummary,
         ) -> HashMap<String, &'a FuncSummary> {
+            let funcs = &sum.functions;
             let mut map = HashMap::with_capacity(funcs.len());
             for f in funcs {
                 let sid = make_symbol_id(
@@ -611,16 +593,16 @@ impl SymbolGraph {
                     &f.name,
                     &f.qualified_name,
                     f.is_static,
-                    f.class_name.as_deref(),
-                    f.params.len(),
+                    sum.is_cpp,
+                    &f.signature,
                 );
                 map.insert(sid, f);
             }
             map
         }
 
-        let old_fns = build_fn_map(rel_file, &old_sum.functions);
-        let new_fns = build_fn_map(rel_file, &new_sum.functions);
+        let old_fns = build_fn_map(rel_file, old_sum);
+        let new_fns = build_fn_map(rel_file, new_sum);
         if old_fns.len() != new_fns.len() {
             return false;
         }
@@ -670,6 +652,7 @@ impl SymbolGraph {
 
         for sid in &sorted_sids {
             let f = new_fns[sid];
+            self.call_sites.insert(sid.clone(), collect_sites(sid, f, all_summaries));
             self.func_meta.insert(sid.clone(), f.clone());
 
             let (local_vars, mut stack_bytes, stack_warnings) = compute_func_stack(
@@ -749,23 +732,15 @@ impl SymbolGraph {
         // 3. Re-resolve direct calls for functions in this file and insert updated edges
         for sid in &sorted_sids {
             let f = new_fns[sid];
-            let mut seen_edge_keys: HashSet<(String, u8)> = HashSet::new();
-            if let Some(existing) = self.outgoing.get(sid) {
-                for eid in existing {
-                    if let Some(e) = self.edges.get(eid) {
-                        seen_edge_keys.insert((e.target.clone(), edge_relation_code(e.relation_type)));
-                    }
-                }
-            }
-
             for call in &f.direct_calls {
-                if let Some(callee_id) = self.resolve_callee_with_headers(
-                    &f.rel_file,
+                if let Some(callee_id) = resolve_callee_with_headers(
+                    &self.name_to_ids, &self.func_meta, &self.active_sources, &self.header_decls,
+                    &f.file_key,
                     &call.callee,
                     call.qualifier.as_deref(),
                     &included_headers,
                 ) {
-                    if callee_id == *sid || !self.nodes.contains_key(&callee_id) {
+                    if !self.nodes.contains_key(&callee_id) {
                         continue;
                     }
                     let is_wk = self.weak_ids.contains(&callee_id)
@@ -779,9 +754,6 @@ impl SymbolGraph {
                     } else {
                         EdgeRelationType::Call
                     };
-                    if !seen_edge_keys.insert((callee_id.clone(), edge_relation_code(rel_type))) {
-                        continue;
-                    }
                     let eid = format!("e_fs_{}", self.next_edge_seq);
                     self.next_edge_seq += 1;
                     self.outgoing.entry(sid.clone()).or_default().push(eid.clone());
@@ -810,6 +782,7 @@ impl SymbolGraph {
                             },
                             registered_at: None,
                             call_site_line: Some(call.line),
+                            call_site_range: Some(call.range),
                             call_site_file: Some(f.rel_file.clone()),
                             call_site_expr: Some(call.expr.clone()),
                             conditions: call.conditions.clone(),
@@ -817,9 +790,6 @@ impl SymbolGraph {
                     );
                 } else if is_boundary_external_api(&call.callee, self.domain_profile) {
                     let ext_id = format!("ext_api:{}", call.callee);
-                    if !seen_edge_keys.insert((ext_id.clone(), edge_relation_code(EdgeRelationType::Call))) {
-                        continue;
-                    }
                     if !self.nodes.contains_key(&ext_id) {
                         self.nodes.insert(
                             ext_id.clone(),
@@ -840,6 +810,8 @@ impl SymbolGraph {
                                 is_weak: false,
                                 is_callback: false,
                                 is_isr: false,
+                                is_isr_reachable: false,
+                                has_race_risk: false,
                                 has_state_machine: false,
                                 stack_bytes: if self.arch_bits == 64 { 32 } else { 16 },
                                 frame_overhead_bytes: 16,
@@ -881,6 +853,7 @@ impl SymbolGraph {
                             label: None,
                             registered_at: None,
                             call_site_line: Some(call.line),
+                            call_site_range: Some(call.range),
                             call_site_file: Some(f.rel_file.clone()),
                             call_site_expr: Some(call.expr.clone()),
                             conditions: call.conditions.clone(),
@@ -893,8 +866,7 @@ impl SymbolGraph {
                 eids.sort_by_key(|eid| {
                     self.edges
                         .get(eid)
-                        .and_then(|e| e.call_site_line)
-                        .unwrap_or(usize::MAX)
+                        .map(edge_order).unwrap_or((usize::MAX, 0))
                 });
             }
             if let Some(node) = self.nodes.get_mut(sid) {
@@ -914,8 +886,12 @@ impl SymbolGraph {
             }
         }
 
-        // 5. Refresh feature entries if call-graph topology changed; otherwise keep line/summary fresh
+        // 5. Refresh feature entries & execution context if call-graph topology changed
         if old_direct_targets != new_direct_targets {
+            let vector_isrs = self.exec_context.vector_table_isrs.clone();
+            let exec_ctx = crate::call_context::ExecContextIndex::build(self, all_summaries, vector_isrs);
+            exec_ctx.apply_node_flags(self);
+            self.exec_context = exec_ctx;
             self.entries = self.discover_entries(all_summaries);
         } else {
             for entry in &mut self.entries {
@@ -929,89 +905,6 @@ impl SymbolGraph {
         true
     }
 
-    fn resolve_callee_with_headers(
-        &self,
-        caller_file: &str,
-        callee_name: &str,
-        qualifier: Option<&str>,
-        included_headers: &HashSet<String>,
-    ) -> Option<String> {
-        if qualifier.is_none() {
-            if let Some(local_sid) = self
-                .tu_name_lookup
-                .get(&(caller_file.to_string(), callee_name.to_string()))
-            {
-                return Some(local_sid.clone());
-            }
-        }
-        let candidates = self.name_to_ids.get(callee_name)?;
-        let visible: Vec<&String> = candidates
-            .iter()
-            .filter(|id| {
-                let Some(fm) = self.func_meta.get(*id) else {
-                    return false;
-                };
-                if fm.is_static && fm.rel_file != caller_file {
-                    return false;
-                }
-                if let Some(q) = qualifier {
-                    if let Some(ref cls) = fm.class_name {
-                        if cls != q && !fm.qualified_name.starts_with(q) {
-                            return false;
-                        }
-                    }
-                }
-                true
-            })
-            .collect();
-
-        if visible.is_empty() {
-            return None;
-        }
-        if visible.len() == 1 {
-            return Some(visible[0].clone());
-        }
-
-        let mut scored: Vec<(&String, i32)> = visible
-            .into_iter()
-            .map(|sid| {
-                let fm = self.func_meta.get(sid).unwrap();
-                let mut score = 0i32;
-
-                if self.active_sources.contains(&fm.rel_file) {
-                    score += 50;
-                }
-                if !fm.is_weak {
-                    score += 40;
-                }
-                let cand_stem = Path::new(&fm.rel_file)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                for inc_h in included_headers.iter() {
-                    if let Some(decls) = self.header_decls.get(inc_h) {
-                        if decls.contains(callee_name) {
-                            score += 60;
-                            break;
-                        }
-                    }
-                    let h_stem = Path::new(inc_h)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if !cand_stem.is_empty() && h_stem == cand_stem {
-                        score += 45;
-                    }
-                }
-                score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
-                (sid, score)
-            })
-            .collect();
-
-        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        scored.first().map(|(id, _)| (*id).clone())
-    }
-
     /// Resolve cursor position `(filePath, line1Based, col0Based)` into the most relevant focus symbol
     /// (call-site target if cursor is on a function call or callback reference, else enclosing function).
     pub fn resolve_at_cursor(
@@ -1023,25 +916,32 @@ impl SymbolGraph {
         let rel = self.to_rel_path(abs_or_rel_file);
         let Some(sym_ids) = self.file_to_symbols.get(&rel) else {
             return CursorResolveResponse {
+                origin_edge_id: None,
                 focus_symbol: None,
                 enclosing_symbol: None,
                 matched_by: "NO_FILE_INDEX".to_string(),
             };
         };
 
-        // Find enclosing function
-        let mut enclosing_id: Option<&String> = None;
-        for sid in sym_ids {
-            if let Some(fm) = self.func_meta.get(sid) {
-                if line_1based >= fm.line_start && line_1based <= fm.line_end {
-                    enclosing_id = Some(sid);
-                    break;
-                }
-            }
-        }
+        // Several definitions may share one line. Prefer the nearest preceding name.
+        let enclosing_id = sym_ids
+            .iter()
+            .filter(|id| {
+                let f = &self.func_meta[*id];
+                (f.line_start..=f.line_end).contains(&line_1based)
+            })
+            .min_by_key(|id| {
+                let f = &self.func_meta[*id];
+                (
+                    f.name_line == line_1based && f.name_col > col_0based,
+                    f.name_line.abs_diff(line_1based),
+                    f.name_col.abs_diff(col_0based),
+                )
+            });
 
         let Some(enc_sid) = enclosing_id else {
             return CursorResolveResponse {
+                origin_edge_id: None,
                 focus_symbol: None,
                 enclosing_symbol: None,
                 matched_by: "OUTSIDE_FUNCTION".to_string(),
@@ -1050,68 +950,131 @@ impl SymbolGraph {
 
         let enclosing_dto = self.nodes.get(enc_sid).cloned();
 
-        // Check outgoing edges from enclosing function whose call_site_line == line_1based
-        if let Some(out_eids) = self.outgoing.get(enc_sid) {
-            let line_edges: Vec<&ResolvedEdge> = out_eids
-                .iter()
+        // Resolve the innermost expression before looking up its target. An unresolved
+        // call must not borrow a neighbouring target from the same source line.
+        if let Some(site) = self
+            .call_sites
+            .get(enc_sid)
+            .into_iter()
+            .flatten()
+            .filter(|site| site.range.contains(line_1based, col_0based))
+            .min_by_key(|site| {
+                (
+                    site.range.end_line - site.range.line,
+                    std::cmp::Reverse(site.range.column),
+                    site.range.end_column,
+                )
+            })
+        {
+            let mut choices = self.outgoing.get(enc_sid).into_iter().flatten()
                 .filter_map(|eid| self.edges.get(eid))
-                .filter(|e| e.call_site_line == Some(line_1based))
-                .collect();
-
-            if !line_edges.is_empty() {
-                // If cursor is on function definition header line itself, focus on enclosing function
-                if let Some(fm) = self.func_meta.get(enc_sid) {
-                    if line_1based == fm.line_start || line_1based == fm.name_line {
+                .filter(|e| e.call_site_range == Some(site.range) && e.relation_type != EdgeRelationType::Bind)
+                .filter(|e| e.kind != EdgeKind::VirtualDispatch || self.feasible_path(
+                    std::slice::from_ref(&e.id), None));
+            if let Some(edge) = choices.next() {
+                // Several legal virtual targets do not give the cursor a unique definition.
+                // Keep the caller as the focus so the user can see all legal branches.
+                if edge.kind != EdgeKind::VirtualDispatch || choices.all(|e| e.target == edge.target) {
+                    if let Some(target) = self.nodes.get(&edge.target) {
                         return CursorResolveResponse {
-                            focus_symbol: enclosing_dto,
-                            enclosing_symbol: None,
-                            matched_by: "FUNCTION_HEADER".to_string(),
+                            origin_edge_id: self.instances.enabled.contains(enc_sid).then(||edge.id.clone()),
+                            focus_symbol: Some(target.clone()),
+                            enclosing_symbol: enclosing_dto,
+                            matched_by: "CALL_SITE".to_string(),
                         };
                     }
-                }
-
-                // Match closest call column if available from AST
-                let mut best_edge = line_edges[0];
-                if let Some(fm) = self.func_meta.get(enc_sid) {
-                    let mut best_dist = usize::MAX;
-                    for e in &line_edges {
-                        let target_name = self
-                            .nodes
-                            .get(&e.target)
-                            .map(|n| n.name.as_str())
-                            .unwrap_or("");
-                        for dc in &fm.direct_calls {
-                            if dc.line == line_1based && dc.callee == target_name {
-                                let end_col = dc.col + dc.callee.len();
-                                let dist = if col_0based >= dc.col && col_0based <= end_col {
-                                    0
-                                } else {
-                                    col_0based.abs_diff(dc.col)
-                                };
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best_edge = e;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(target_dto) = self.nodes.get(&best_edge.target).cloned() {
-                    return CursorResolveResponse {
-                        focus_symbol: Some(target_dto),
-                        enclosing_symbol: enclosing_dto,
-                        matched_by: "CALL_SITE".to_string(),
-                    };
                 }
             }
         }
 
         CursorResolveResponse {
+            origin_edge_id: None,
             focus_symbol: enclosing_dto,
             enclosing_symbol: None,
             matched_by: "ENCLOSING_FUNCTION".to_string(),
         }
+    }
+
+    /// Specialize a direct call to a dispatcher when every argument at the root
+    /// names a known const table. Leave the shared graph and unknown paths intact.
+    pub(crate) fn excluded_dispatch_edges(&self, root: &str) -> HashSet<String> {
+        let mut excluded = HashSet::new();
+        let Some(caller) = self.func_meta.get(root) else {
+            return excluded;
+        };
+        let mut sites_by_target: HashMap<&str, Vec<&AstDirectCall>> = HashMap::new();
+        for edge in self
+            .outgoing
+            .get(root)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.edges.get(id))
+        {
+            if edge.relation_type != EdgeRelationType::Call || edge.target == root {
+                continue;
+            }
+            if let Some(site) = caller
+                .direct_calls
+                .iter()
+                .find(|c| Some(c.range) == edge.call_site_range)
+            {
+                sites_by_target.entry(&edge.target).or_default().push(site);
+            }
+        }
+        for (id, sites) in sites_by_target {
+            let Some(dispatcher) = self.func_meta.get(id) else {
+                continue;
+            };
+            for call in &dispatcher.indirect_calls {
+                let Some(field) = &call.field else { continue };
+                let Some(param) = dispatcher
+                    .params
+                    .iter()
+                    .find(|p| p.name == call.receiver && p.is_ptr)
+                else {
+                    continue;
+                };
+                let known: Option<HashSet<_>> = sites
+                    .iter()
+                    .map(|site| {
+                        let table = site.args.get(param.index)?.address_of_ident.as_ref()?;
+                        if caller.local_decls.iter().any(|d| d.name == *table)
+                            || caller.params.iter().any(|p| p.name == *table)
+                        {
+                            return None;
+                        }
+                        self.constant_tables.get(&(
+                            caller.file_key.clone(),
+                            table.clone(),
+                            field.clone(),
+                        ))
+                    })
+                    .collect();
+                let Some(known) = known else { continue };
+                let candidates: Vec<_> = self
+                    .outgoing
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|eid| self.edges.get(eid))
+                    .filter(|edge| {
+                        edge.kind == EdgeKind::OpsTable && edge.call_site_range == Some(call.range)
+                    })
+                    .collect();
+                if known
+                    .iter()
+                    .all(|target| candidates.iter().any(|e| &e.target == *target))
+                {
+                    excluded.extend(
+                        candidates
+                            .iter()
+                            .filter(|e| !known.contains(&e.target))
+                            .map(|e| e.id.clone()),
+                    );
+                }
+            }
+        }
+        excluded
     }
 
     /// Lazy bidirectional butterfly slice centered at `center_id` for Source Insight Live Relation Graph.
@@ -1123,17 +1086,84 @@ impl SymbolGraph {
         max_nodes_per_side: usize,
         include_bind_edges: bool,
     ) -> Option<ButterflySliceResponse> {
-        let center = self.nodes.get(center_id)?.clone();
+        self.slice_with_origin(center_id, upstream_depth, downstream_depth, max_nodes_per_side, include_bind_edges, None)
+    }
 
+    pub fn slice_with_origin(
+        &self,
+        center_id: &str,
+        upstream_depth: usize,
+        downstream_depth: usize,
+        max_nodes_per_side: usize,
+        include_bind_edges: bool,
+        origin_edge_id: Option<&str>,
+    ) -> Option<ButterflySliceResponse> {
+        self.slice_interactive(
+            center_id,
+            upstream_depth,
+            downstream_depth,
+            max_nodes_per_side,
+            include_bind_edges,
+            origin_edge_id,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_interactive(
+        &self,
+        center_id: &str,
+        upstream_depth: usize,
+        downstream_depth: usize,
+        max_nodes_per_side: usize,
+        include_bind_edges: bool,
+        origin_edge_id: Option<&str>,
+        expanded_upstream_ids: &[String],
+        expanded_downstream_ids: &[String],
+    ) -> Option<ButterflySliceResponse> {
+        let origin = origin_edge_id
+            .and_then(|eid| self.edges.get(eid))
+            .filter(|e| e.target == center_id);
+        let mut center = self.nodes.get(center_id)?.clone();
+        let mut excluded = self.excluded_dispatch_edges(center_id);
+        let max_proj_depth = downstream_depth.saturating_add(if expanded_downstream_ids.is_empty() { 0 } else { 4 });
+        let projection = self.project(center_id, origin, max_proj_depth);
+        excluded.extend(projection.rejected);
         let mut upstream_ids: Vec<String> = Vec::new();
         let mut downstream_ids: Vec<String> = Vec::new();
         let mut collected_edges: Vec<RelationEdgeDto> = Vec::new();
         let mut seen_eids: HashSet<String> = HashSet::new();
 
+        let make_edge_dto = |edge: &ResolvedEdge| -> RelationEdgeDto {
+            let mut dto = edge_to_dto(edge);
+            let (reg_abs, reg_line) = crate::call_context::parse_registered_location(
+                &self.root_dir,
+                edge.registered_at.as_deref(),
+            );
+            dto.registered_abs_path = reg_abs;
+            dto.registered_line = reg_line;
+            if let Some(paths) = projection.contexts.get(&edge.id) {
+                if let Some(first) = paths.first() {
+                    for cond in &first.conditions {
+                        if !dto.conditions.contains(cond)
+                            && paths.iter().all(|p| p.conditions.contains(cond))
+                        {
+                            dto.conditions.push(cond.clone());
+                        }
+                    }
+                }
+                dto.dispatch_contexts.extend(paths.iter().cloned());
+            }
+            dto
+        };
+
         // BFS Upstream (incoming)
         let mut up_seen: HashSet<String> = HashSet::from([center_id.to_string()]);
-        let mut up_q: VecDeque<(String, usize)> = VecDeque::from([(center_id.to_string(), 0)]);
-        while let Some((curr, depth)) = up_q.pop_front() {
+        let mut up_q = VecDeque::from([(center_id.to_string(), Vec::<String>::new())]);
+        let mut reverse_budget = 2048;
+        while let Some((curr, path)) = up_q.pop_front() {
+            let depth = path.len();
             if depth >= upstream_depth || upstream_ids.len() >= max_nodes_per_side {
                 continue;
             }
@@ -1142,15 +1172,66 @@ impl SymbolGraph {
                     let Some(edge) = self.edges.get(eid) else {
                         continue;
                     };
+                    if excluded.contains(eid) {
+                        continue;
+                    }
+                    if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if depth == 0 && origin.is_some_and(|o| o.id != *eid) {
+                        continue;
+                    }
+                    let mut next = path.clone();
+                    next.insert(0, eid.clone());
+                    let sensitive = self.instances.enabled.contains(&edge.source);
+                    if sensitive && !self.feasible_path(&next, None) {
+                        continue;
+                    }
+                    if seen_eids.insert(eid.clone()) {
+                        collected_edges.push(make_edge_dto(edge));
+                    }
+                    let fresh = up_seen.insert(edge.source.clone());
+                    if fresh && upstream_ids.len() < max_nodes_per_side {
+                        upstream_ids.push(edge.source.clone());
+                    }
+                    if depth + 1 < upstream_depth
+                        && reverse_budget > 0
+                        && (fresh || sensitive && !path.contains(eid))
+                    {
+                        reverse_budget -= 1;
+                        up_q.push_back((edge.source.clone(), next));
+                    }
+                }
+            }
+        }
+
+        // Per-node incremental upstream expansion (only expands branches the user clicked + on)
+        let hard_cap = max_nodes_per_side.saturating_add(48);
+        for exp_id in expanded_upstream_ids {
+            if !up_seen.contains(exp_id) || upstream_ids.len() >= hard_cap {
+                continue;
+            }
+            if let Some(in_eids) = self.incoming.get(exp_id) {
+                let mut added_for_node = 0usize;
+                for eid in in_eids {
+                    let Some(edge) = self.edges.get(eid) else {
+                        continue;
+                    };
+                    if excluded.contains(eid) {
+                        continue;
+                    }
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
                         continue;
                     }
                     if seen_eids.insert(eid.clone()) {
-                        collected_edges.push(edge_to_dto(edge));
+                        collected_edges.push(make_edge_dto(edge));
                     }
-                    if up_seen.insert(edge.source.clone()) && upstream_ids.len() < max_nodes_per_side {
+                    if up_seen.insert(edge.source.clone()) && upstream_ids.len() < hard_cap {
                         upstream_ids.push(edge.source.clone());
-                        up_q.push_back((edge.source.clone(), depth + 1));
+                        added_for_node += 1;
+                        if added_for_node >= 16 {
+                            break;
+                        }
                     }
                 }
             }
@@ -1168,11 +1249,14 @@ impl SymbolGraph {
                     let Some(edge) = self.edges.get(eid) else {
                         continue;
                     };
+                    if excluded.contains(eid) {
+                        continue;
+                    }
                     if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
                         continue;
                     }
                     if seen_eids.insert(eid.clone()) {
-                        collected_edges.push(edge_to_dto(edge));
+                        collected_edges.push(make_edge_dto(edge));
                     }
                     if down_seen.insert(edge.target.clone())
                         && downstream_ids.len() < max_nodes_per_side
@@ -1184,14 +1268,104 @@ impl SymbolGraph {
             }
         }
 
+        // Per-node incremental downstream expansion
+        for exp_id in expanded_downstream_ids {
+            if !down_seen.contains(exp_id) || downstream_ids.len() >= hard_cap {
+                continue;
+            }
+            if let Some(out_eids) = self.outgoing.get(exp_id) {
+                let mut added_for_node = 0usize;
+                for eid in out_eids {
+                    let Some(edge) = self.edges.get(eid) else {
+                        continue;
+                    };
+                    if excluded.contains(eid) {
+                        continue;
+                    }
+                    if !include_bind_edges && edge.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if seen_eids.insert(eid.clone()) {
+                        collected_edges.push(make_edge_dto(edge));
+                    }
+                    if down_seen.insert(edge.target.clone()) && downstream_ids.len() < hard_cap {
+                        downstream_ids.push(edge.target.clone());
+                        added_for_node += 1;
+                        if added_for_node >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute exact unexpanded neighbor counts relative to currently visible nodes
+        let visible_nodes: HashSet<&str> = std::iter::once(center_id)
+            .chain(upstream_ids.iter().map(String::as_str))
+            .chain(downstream_ids.iter().map(String::as_str))
+            .collect();
+
+        let count_hidden_in = |nid: &str| -> usize {
+            let mut hidden: HashSet<&str> = HashSet::new();
+            if let Some(eids) = self.incoming.get(nid) {
+                for eid in eids {
+                    if excluded.contains(eid) {
+                        continue;
+                    }
+                    let Some(e) = self.edges.get(eid) else { continue };
+                    if !include_bind_edges && e.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if !visible_nodes.contains(e.source.as_str()) {
+                        hidden.insert(e.source.as_str());
+                    }
+                }
+            }
+            hidden.len()
+        };
+
+        let count_hidden_out = |nid: &str| -> usize {
+            let mut hidden: HashSet<&str> = HashSet::new();
+            if let Some(eids) = self.outgoing.get(nid) {
+                for eid in eids {
+                    if excluded.contains(eid) {
+                        continue;
+                    }
+                    let Some(e) = self.edges.get(eid) else { continue };
+                    if !include_bind_edges && e.relation_type == EdgeRelationType::Bind {
+                        continue;
+                    }
+                    if !visible_nodes.contains(e.target.as_str()) {
+                        hidden.insert(e.target.as_str());
+                    }
+                }
+            }
+            hidden.len()
+        };
+
+        center.unexpanded_incoming_count = count_hidden_in(center_id);
+        center.unexpanded_outgoing_count = count_hidden_out(center_id);
+
         let upstream_nodes: Vec<SymbolNodeDto> = upstream_ids
             .iter()
-            .filter_map(|id| self.nodes.get(id).cloned())
+            .filter_map(|id| {
+                let mut n = self.nodes.get(id)?.clone();
+                n.unexpanded_incoming_count = count_hidden_in(id);
+                n.unexpanded_outgoing_count = 0;
+                Some(n)
+            })
             .collect();
         let downstream_nodes: Vec<SymbolNodeDto> = downstream_ids
             .iter()
-            .filter_map(|id| self.nodes.get(id).cloned())
+            .filter_map(|id| {
+                let mut n = self.nodes.get(id)?.clone();
+                n.unexpanded_incoming_count = 0;
+                n.unexpanded_outgoing_count = count_hidden_out(id);
+                Some(n)
+            })
             .collect();
+
+        let call_context = self.exec_context.build_context(self, center_id);
 
         Some(ButterflySliceResponse {
             total_incoming: self.incoming.get(center_id).map(|v| v.len()).unwrap_or(0),
@@ -1200,6 +1374,7 @@ impl SymbolGraph {
             upstream_nodes,
             downstream_nodes,
             edges: collected_edges,
+            call_context,
         })
     }
 
@@ -1236,8 +1411,20 @@ impl SymbolGraph {
                 symbol_id: sid.clone(),
                 name: node.name.clone(),
                 line_1based: node.line_start,
-                incoming_call_count: in_eids.map(|v| v.len()).unwrap_or(0),
-                outgoing_call_count: out_eids.map(|v| v.len()).unwrap_or(0),
+                incoming_call_count: in_eids
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.edges.get(id))
+                    .map(|e| &e.source)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                outgoing_call_count: out_eids
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.edges.get(id))
+                    .map(|e| &e.target)
+                    .collect::<HashSet<_>>()
+                    .len(),
                 callback_trigger_sources: cb_sources,
                 self_stack_bytes: node.stack_bytes,
                 stack_warning: node.stack_warnings.first().cloned(),
@@ -1314,13 +1501,13 @@ impl SymbolGraph {
             });
         };
 
-        // 1. Main entry
+        // 1. Main & Reset entries
         for (sid, node) in &self.nodes {
-            if node.name == "main" {
+            if node.name == "main" || node.name == "Reset_Handler" {
                 push_entry(
                     EntryCategory::MainLoop,
                     sid.clone(),
-                    format!("main() — 主程序入口 ({})", node.file),
+                    format!("{}() — 启动/主入口 ({})", node.name, node.file),
                     node.brief.clone(),
                     None,
                 );
@@ -1372,6 +1559,23 @@ impl SymbolGraph {
                             sid,
                             format!("{}() [{}.{}]", b.target_fn, g.name, b.field),
                             format!("挂载于 {} ({}:{})", g.type_str, sum.rel_file, b.line),
+                            None,
+                        );
+                    }
+                }
+                for tb in &g.table_bindings {
+                    if let Some(sid) = self.find_symbol_by_name_near(&sum.rel_file, &tb.target_fn) {
+                        let slot = match (&tb.key_expr, &tb.field) {
+                            (Some(k), Some(f)) => format!("{}[{}].{}", g.name, k, f),
+                            (Some(k), None) => format!("{}[{}]", g.name, k),
+                            (None, Some(f)) => format!("{}.{}", g.name, f),
+                            (None, None) => format!("{}[]", g.name),
+                        };
+                        push_entry(
+                            EntryCategory::CmdTable,
+                            sid,
+                            format!("{}() [{}]", tb.target_fn, slot),
+                            format!("表驱动注册于 {} ({}:{})", g.name, sum.rel_file, tb.line),
                             None,
                         );
                     }
@@ -1455,6 +1659,10 @@ impl SymbolGraph {
             .cloned()
     }
 
+    pub(crate) fn find_symbol_near(&self, rel_file: &str, name: &str) -> Option<String> {
+        self.find_symbol_by_name_near(rel_file, name)
+    }
+
     fn find_symbol_by_name_near(&self, rel_file: &str, name: &str) -> Option<String> {
         if let Some(exact) = self.find_symbol_in_file(rel_file, name) {
             return Some(exact);
@@ -1468,6 +1676,7 @@ impl SymbolGraph {
 
 pub fn edge_to_dto(e: &ResolvedEdge) -> RelationEdgeDto {
     RelationEdgeDto {
+        dispatch_contexts: Vec::new(),
         id: e.id.clone(),
         source: e.source.clone(),
         target: e.target.clone(),
@@ -1475,21 +1684,160 @@ pub fn edge_to_dto(e: &ResolvedEdge) -> RelationEdgeDto {
         relation_type: e.relation_type,
         label: e.label.clone(),
         registered_at: e.registered_at.clone(),
+        registered_abs_path: None,
+        registered_line: None,
         call_site_line: e.call_site_line,
+        call_site_range: e.call_site_range,
         call_site_file: e.call_site_file.clone(),
         call_site_expr: e.call_site_expr.clone(),
         conditions: e.conditions.clone(),
     }
 }
 
-fn edge_relation_code(rt: EdgeRelationType) -> u8 {
-    match rt {
-        EdgeRelationType::Call => 0,
-        EdgeRelationType::Bind => 1,
-        EdgeRelationType::InvokeCb => 2,
-        EdgeRelationType::WeakHook => 3,
-        EdgeRelationType::VirtualCall => 4,
+fn edge_order(e: &ResolvedEdge) -> (usize, usize) {
+    (
+        e.call_site_line.unwrap_or(usize::MAX),
+        e.call_site_range.map_or(0, |r| r.column),
+    )
+}
+
+fn collect_sites(
+    caller: &str,
+    f: &FuncSummary,
+    summaries: &HashMap<String, FileSymbolSummary>,
+) -> Vec<CallSite> {
+    let mut sites = std::collections::BTreeMap::new();
+    let contexts = &summaries[&f.file_key].contexts;
+    // C++ member calls may also be candidates for indirect dispatch. Both interpretations
+    // share one source site, while nested calls have distinct end positions.
+    for call in &f.indirect_calls {
+        sites.insert(
+            call.range,
+            CallSite {
+                caller: caller.into(),
+                file: f.rel_file.clone(),
+                contexts: contexts.clone(),
+                range: call.range,
+                expr: call.expr.clone(),
+                receiver: Some(call.receiver.clone()),
+                args: call.args.clone(),
+                conditions: call.conditions.clone(),
+            },
+        );
     }
+    for call in &f.direct_calls {
+        sites.entry(call.range).or_insert_with(|| CallSite {
+            caller: caller.into(),
+            file: f.rel_file.clone(),
+            contexts: contexts.clone(),
+            range: call.range,
+            expr: call.expr.clone(),
+            receiver: None,
+            args: call.args.clone(),
+            conditions: call.conditions.clone(),
+        });
+    }
+    sites.into_values().collect()
+}
+
+fn resolve_callee_with_headers(
+    name_to_ids: &HashMap<String, Vec<String>>,
+    func_meta: &HashMap<String, FuncSummary>,
+    active_sources: &HashSet<String>,
+    header_decls: &HashMap<String, HashSet<String>>,
+    caller_file: &str,
+    callee_name: &str,
+    qualifier: Option<&str>,
+    included_headers: &HashSet<String>,
+) -> Option<String> {
+    let candidates = name_to_ids.get(callee_name)?;
+    let mut visible: Vec<&String> = candidates
+        .iter()
+        .filter(|id| {
+            let Some(fm) = func_meta.get(*id) else {
+                return false;
+            };
+            if fm.is_static
+                && fm.file_key != caller_file
+                && !included_headers.contains(&fm.file_key)
+            {
+                return false;
+            }
+            if let Some(q) = qualifier {
+                if let Some(ref cls) = fm.class_name {
+                    if cls != q && !fm.qualified_name.starts_with(q) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Internal linkage (including a visible header definition) takes precedence.
+    // An external weak definition in this file may still be overridden at link time.
+    if visible.iter().any(|id| func_meta[*id].is_static) {
+        visible.retain(|id| func_meta[*id].is_static);
+    }
+    if visible.iter().any(|id| !func_meta[*id].is_weak) {
+        visible.retain(|id| !func_meta[*id].is_weak);
+    }
+    if visible
+        .iter()
+        .any(|id| func_meta[*id].file_key == caller_file)
+    {
+        visible.retain(|id| func_meta[*id].file_key == caller_file);
+    } else if visible
+        .iter()
+        .any(|id| included_headers.contains(&func_meta[*id].file_key))
+    {
+        visible.retain(|id| included_headers.contains(&func_meta[*id].file_key));
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    if visible.len() == 1 {
+        return Some(visible[0].clone());
+    }
+
+    let mut scored: Vec<(&String, i32)> = visible
+        .into_iter()
+        .map(|sid| {
+            let fm = func_meta.get(sid).unwrap();
+            let mut score = 0i32;
+
+            if active_sources.contains(&fm.rel_file) {
+                score += 50;
+            }
+            if !fm.is_weak {
+                score += 40;
+            }
+            let cand_stem = Path::new(&fm.rel_file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            for inc_h in included_headers.iter() {
+                if let Some(decls) = header_decls.get(inc_h) {
+                    if decls.contains(callee_name) {
+                        score += 60;
+                        break;
+                    }
+                }
+                let h_stem = Path::new(inc_h)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if !cand_stem.is_empty() && h_stem == cand_stem {
+                    score += 45;
+                }
+            }
+            score += (dir_lcp_depth(caller_file, &fm.rel_file) as i32) * 15;
+            (sid, score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    scored.first().map(|(id, _)| (*id).clone())
 }
 
 fn extract_callback_relevant_calls<'a>(
@@ -1510,95 +1858,6 @@ fn extract_callback_relevant_calls<'a>(
         .collect()
 }
 
-fn lexical_join_norm(base: &Path, rel: &str) -> String {
-    let mut stack: Vec<String> = Vec::new();
-    let base_s = normalize_slash(base);
-    let has_leading = base_s.starts_with('/');
-    for seg in base_s.split('/').chain(rel.replace('\\', "/").split('/')) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other.to_string()),
-        }
-    }
-    if has_leading {
-        format!("/{}", stack.join("/"))
-    } else {
-        stack.join("/")
-    }
-}
-
-fn resolve_include_graph(
-    model: &WorkspaceProjectModel,
-    summaries: &HashMap<String, FileSymbolSummary>,
-) -> HashMap<String, Vec<String>> {
-    let mut header_by_base: HashMap<String, Vec<String>> = HashMap::new();
-    let mut abs_str_to_rel: HashMap<String, String> = HashMap::with_capacity(summaries.len());
-    for (rel, sum) in summaries {
-        abs_str_to_rel.insert(normalize_slash(&sum.abs_path), rel.clone());
-        if sum.is_header {
-            if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
-                header_by_base
-                    .entry(base.to_string())
-                    .or_default()
-                    .push(rel.clone());
-            }
-        }
-    }
-
-    let inc_dirs: Vec<PathBuf> = model
-        .active_target()
-        .map(|t| t.include_dirs.clone())
-        .unwrap_or_default();
-
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    for (rel, sum) in summaries {
-        let mut resolved = Vec::new();
-        let cur_dir = sum.abs_path.parent();
-        for inc in &sum.includes {
-            let mut found: Option<String> = None;
-            if let Some(cd) = cur_dir {
-                let key = lexical_join_norm(cd, inc);
-                if let Some(r) = abs_str_to_rel.get(&key) {
-                    found = Some(r.clone());
-                }
-            }
-            if found.is_none() {
-                for idir in &inc_dirs {
-                    let key = lexical_join_norm(idir, inc);
-                    if let Some(r) = abs_str_to_rel.get(&key) {
-                        found = Some(r.clone());
-                        break;
-                    }
-                }
-            }
-            if found.is_none() {
-                if summaries.contains_key(inc) {
-                    found = Some(inc.clone());
-                } else if let Some(base) = Path::new(inc).file_name().and_then(|s| s.to_str()) {
-                    if let Some(cands) = header_by_base.get(base) {
-                        if let Some(best) = cands
-                            .iter()
-                            .max_by_key(|c| dir_lcp_depth(rel, c))
-                        {
-                            found = Some(best.clone());
-                        }
-                    }
-                }
-            }
-            if let Some(r) = found {
-                if !resolved.contains(&r) {
-                    resolved.push(r);
-                }
-            }
-        }
-        out.insert(rel.clone(), resolved);
-    }
-    out
-}
-
 fn collect_transitive_headers(
     start_file: &str,
     inc_graph: &HashMap<String, Vec<String>>,
@@ -1606,9 +1865,6 @@ fn collect_transitive_headers(
     let mut visited = HashSet::new();
     let mut q = VecDeque::from([start_file.to_string()]);
     while let Some(curr) = q.pop_front() {
-        if visited.len() >= 64 {
-            break;
-        }
         if let Some(children) = inc_graph.get(&curr) {
             for ch in children {
                 if visited.insert(ch.clone()) {

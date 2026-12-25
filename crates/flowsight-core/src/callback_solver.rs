@@ -33,6 +33,7 @@ pub struct SolvedCallbackEdge {
     pub label: String,
     pub registered_at: Option<String>,
     pub call_site_line: Option<usize>,
+    pub call_site_range: Option<crate::types::CallRange>,
     pub call_site_file: Option<String>,
     pub call_site_expr: Option<String>,
     pub conditions: Vec<String>,
@@ -64,7 +65,7 @@ where
     let mut virtual_nodes: Vec<VirtualTriggerNode> = Vec::new();
     let mut seen_virt: HashSet<String> = HashSet::new();
     let mut edges: Vec<SolvedCallbackEdge> = Vec::new();
-    let mut seen_edges: HashSet<(String, String, u8)> = HashSet::new();
+    let mut seen_edges = HashSet::new();
     let mut rtos_task_stacks: HashMap<String, u32> = HashMap::new();
     let mut discovered_isr_ids: HashSet<String> = HashSet::new();
 
@@ -93,7 +94,16 @@ where
             EdgeRelationType::VirtualCall => 4,
             EdgeRelationType::Call => 0,
         };
-        if e.source_id != e.target_id && seen_edges.insert((e.source_id.clone(), e.target_id.clone(), rt_tag)) {
+        if (e.source_id != e.target_id || e.relation_type == EdgeRelationType::InvokeCb)
+            && seen_edges.insert((
+                e.source_id.clone(),
+                e.target_id.clone(),
+                rt_tag,
+                e.call_site_line,
+                e.call_site_range,
+                e.call_site_file.clone(),
+            ))
+        {
             edges.push(e);
         }
     };
@@ -101,10 +111,10 @@ where
     // ------------------------------------------------------------------------
     // 1. Seed global struct initializers (C99 `.field = fn` ops-tables & Linux drivers)
     // ------------------------------------------------------------------------
-    for summary in summaries.values() {
+    for (file_key, summary) in summaries {
         for g in &summary.globals {
             for b in &g.struct_init_bindings {
-                let Some(target_id) = resolve_callee(&summary.rel_file, &b.target_fn, None) else {
+                let Some(target_id) = resolve_callee(file_key, &b.target_fn, None) else {
                     continue;
                 };
                 let binding = CallbackBinding {
@@ -153,6 +163,7 @@ where
                         label: format!("{}.{} = {}", g.name, b.field, b.target_fn),
                         registered_at: Some(format!("{}:{} ({}.{})", summary.rel_file, b.line, g.name, b.field)),
                         call_site_line: Some(b.line),
+                        call_site_range: None,
                         call_site_file: Some(summary.rel_file.clone()),
                         call_site_expr: Some(format!(".{} = {}", b.field, b.target_fn)),
                         conditions: Vec::new(),
@@ -162,7 +173,7 @@ where
 
             // Positional struct-array tables & pure function-pointer array tables
             for tb in &g.table_bindings {
-                let Some(target_id) = resolve_callee(&summary.rel_file, &tb.target_fn, None) else {
+                let Some(target_id) = resolve_callee(file_key, &tb.target_fn, None) else {
                     continue;
                 };
                 let key_lbl = tb.key_expr.clone().unwrap_or_else(|| g.name.clone());
@@ -225,13 +236,15 @@ where
                 let Some(fn_ident) = candidate_fn else {
                     continue;
                 };
+                if func.local_decls.iter().any(|v|v.name==fn_ident)
+                    || func.params.iter().any(|v|v.name==fn_ident) { continue; }
                 if fn_ident == call.callee {
                     continue;
                 }
-                let Some(target_id) = resolve_callee(&func.rel_file, fn_ident, None) else {
+                let Some(target_id) = resolve_callee(&func.file_key, fn_ident, None) else {
                     continue;
                 };
-                if let Some(callee_id) = resolve_callee(&func.rel_file, &call.callee, call.qualifier.as_deref()) {
+                if let Some(callee_id) = resolve_callee(&func.file_key, &call.callee, call.qualifier.as_deref()) {
                     let binding = CallbackBinding {
                         target_symbol_id: target_id.clone(),
                         target_name: fn_ident.to_string(),
@@ -252,6 +265,7 @@ where
                             label: format!("注册回调 ({})", call.callee),
                             registered_at: Some(format!("{}:{}", func.rel_file, call.line)),
                             call_site_line: Some(call.line),
+                            call_site_range: Some(call.range),
                             call_site_file: Some(func.rel_file.clone()),
                             call_site_expr: Some(call.expr.clone()),
                             conditions: call.conditions.clone(),
@@ -266,7 +280,7 @@ where
             if sw.rhs_param_index.is_some() {
                 continue;
             }
-            let Some(target_id) = resolve_callee(&func.rel_file, &sw.rhs_ident, None) else {
+            let Some(target_id) = resolve_callee(&func.file_key, &sw.rhs_ident, None) else {
                 continue;
             };
             for slot in &sw.lhs_slots {
@@ -289,6 +303,7 @@ where
                     label: format!(".{} = {}", sw.lhs_field.as_deref().unwrap_or("cb"), sw.rhs_ident),
                     registered_at: Some(format!("{}:{}", func.rel_file, sw.line)),
                     call_site_line: Some(sw.line),
+                    call_site_range: None,
                     call_site_file: Some(func.rel_file.clone()),
                     call_site_expr: Some(sw.expr.clone()),
                     conditions: sw.conditions.clone(),
@@ -319,6 +334,7 @@ where
                                     label: format!("Workqueue 调度 ({} -> {})", cname, tname),
                                     registered_at: Some(format!("{}:{} (INIT_WORK {})", reg_file, reg_line, clean_v)),
                                     call_site_line: Some(call.line),
+                                    call_site_range: Some(call.range),
                                     call_site_file: Some(func.rel_file.clone()),
                                     call_site_expr: Some(call.expr.clone()),
                                     conditions: call.conditions.clone(),
@@ -342,6 +358,7 @@ where
                                     label: format!("Kernel Timer ({} -> {})", cname, tname),
                                     registered_at: Some(format!("{}:{} (timer_setup {})", reg_file, reg_line, clean_v)),
                                     call_site_line: Some(call.line),
+                                    call_site_range: Some(call.range),
                                     call_site_file: Some(func.rel_file.clone()),
                                     call_site_expr: Some(call.expr.clone()),
                                     conditions: call.conditions.clone(),
@@ -364,7 +381,7 @@ where
         for (fn_id, func) in func_map {
             for pf in &func.param_forwards {
                 if let Some(incoming) = param_values.get(&(fn_id.clone(), pf.param_index)) {
-                    if let Some(callee_id) = resolve_callee(&func.rel_file, &pf.callee, None) {
+                    if let Some(callee_id) = resolve_callee(&func.file_key, &pf.callee, None) {
                         for b in incoming {
                             if b.hop_chain.len() >= 8 || b.hop_chain.contains(&pf.callee) {
                                 continue;
@@ -491,7 +508,16 @@ where
                 }
             }
             if bindings.is_empty() {
-                for slot in &ic.slot_keys {
+                // A concrete table binding is stronger evidence than a type-wide union.
+                let concrete = ic
+                    .slot_keys
+                    .iter()
+                    .filter(|s| matches!(s, SlotKey::VarField(..)));
+                let fallback = ic
+                    .slot_keys
+                    .iter()
+                    .filter(|s| !matches!(s, SlotKey::VarField(..)));
+                for slot in concrete.chain(fallback) {
                     if let Some(bs) = slot_values.get(slot) {
                         if !bs.is_empty() {
                             if matches!(slot, SlotKey::FieldOnly(_)) && bs.len() > 6 {
@@ -533,6 +559,7 @@ where
                     label,
                     registered_at: Some(reg_trace),
                     call_site_line: Some(ic.line),
+                    call_site_range: Some(ic.range),
                     call_site_file: Some(func.rel_file.clone()),
                     call_site_expr: Some(ic.expr.clone()),
                     conditions: ic.conditions.clone(),
@@ -587,12 +614,129 @@ where
                             label: format!("virtual -> {}::{}", d_cls, impl_fn.name),
                             registered_at: Some(format!("{}:{}", impl_fn.rel_file, impl_fn.line_start)),
                             call_site_line: Some(base_fn.line_start),
+                            call_site_range: None,
                             call_site_file: Some(base_fn.rel_file.clone()),
                             call_site_expr: Some(format!("{}::{}", base_cls, base_fn.name)),
                             conditions: Vec::new(),
                         });
                     }
                 }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. RTOS IPC Cross-Context Pairing (Queue / Semaphore / EventGroup)
+    //    Connects ISR/Producer send -> Task/Consumer receive across shared handle
+    // ------------------------------------------------------------------------
+    let mut ipc_senders: HashMap<String, Vec<(&String, &FuncSummary, &crate::types::AstDirectCall)>> =
+        HashMap::new();
+    let mut ipc_receivers: HashMap<
+        String,
+        Vec<(&String, &FuncSummary, &crate::types::AstDirectCall)>,
+    > = HashMap::new();
+
+    for (sid, func) in func_map {
+        for call in &func.direct_calls {
+            let cname = call.callee.as_str();
+            let is_send = matches!(
+                cname,
+                "xQueueSend"
+                    | "xQueueSendToBack"
+                    | "xQueueSendToFront"
+                    | "xQueueOverwrite"
+                    | "xQueueSendFromISR"
+                    | "xQueueSendToBackFromISR"
+                    | "xQueueSendToFrontFromISR"
+                    | "xQueueOverwriteFromISR"
+                    | "xSemaphoreGive"
+                    | "xSemaphoreGiveFromISR"
+                    | "xEventGroupSetBits"
+                    | "xEventGroupSetBitsFromISR"
+                    | "rt_mq_send"
+                    | "rt_mq_urgent"
+                    | "rt_mb_send"
+                    | "rt_sem_release"
+                    | "rt_event_send"
+                    | "osMessageQueuePut"
+                    | "osSemaphoreRelease"
+                    | "osEventFlagsSet"
+                    | "k_msgq_put"
+                    | "k_sem_give"
+                    | "k_event_post"
+            );
+            let is_recv = matches!(
+                cname,
+                "xQueueReceive"
+                    | "xQueuePeek"
+                    | "xSemaphoreTake"
+                    | "xEventGroupWaitBits"
+                    | "rt_mq_recv"
+                    | "rt_mb_recv"
+                    | "rt_sem_take"
+                    | "rt_event_recv"
+                    | "osMessageQueueGet"
+                    | "osSemaphoreAcquire"
+                    | "osEventFlagsWait"
+                    | "k_msgq_get"
+                    | "k_sem_take"
+                    | "k_event_wait"
+            );
+            if !is_send && !is_recv {
+                continue;
+            }
+            let Some(arg0) = call.args.first() else {
+                continue;
+            };
+            let handle = arg0
+                .address_of_ident
+                .as_deref()
+                .or(arg0.ident.as_deref())
+                .map(|s| clean_work_var_name(s))
+                .unwrap_or_default();
+            if handle.len() < 2 || matches!(handle.as_str(), "NULL" | "nullptr" | "0") {
+                continue;
+            }
+            if is_send {
+                ipc_senders.entry(handle).or_default().push((sid, func, call));
+            } else {
+                ipc_receivers
+                    .entry(handle)
+                    .or_default()
+                    .push((sid, func, call));
+            }
+        }
+    }
+
+    for (handle, senders) in &ipc_senders {
+        let Some(receivers) = ipc_receivers.get(handle) else {
+            continue;
+        };
+        // Avoid combinatorial blowup on overly generic handle names
+        if senders.len().saturating_mul(receivers.len()) > 24 {
+            continue;
+        }
+        for (src_sid, src_fn, src_call) in senders {
+            for (dst_sid, dst_fn, dst_call) in receivers {
+                if src_sid == dst_sid {
+                    continue;
+                }
+                push_edge(SolvedCallbackEdge {
+                    source_id: (*src_sid).clone(),
+                    target_id: (*dst_sid).clone(),
+                    kind: EdgeKind::AsyncCallback,
+                    relation_type: EdgeRelationType::InvokeCb,
+                    label: format!("IPC [{}] ({} -> {})", handle, src_call.callee, dst_call.callee),
+                    registered_at: Some(format!(
+                        "{}:{} (接收于 {}:{})",
+                        dst_fn.rel_file, dst_call.line, dst_fn.name, dst_call.line
+                    )),
+                    call_site_line: Some(src_call.line),
+                    call_site_range: Some(src_call.range),
+                    call_site_file: Some(src_fn.rel_file.clone()),
+                    call_site_expr: Some(src_call.expr.clone()),
+                    conditions: src_call.conditions.clone(),
+                });
             }
         }
     }
@@ -640,7 +784,7 @@ fn handle_async_registration_primitive<F, V, E>(
             }
             if let Some(arg) = call.args.get(idx) {
                 if let Some(ref handler_name) = arg.ident {
-                    if let Some(tid) = resolve_callee(&func.rel_file, handler_name, None) {
+                    if let Some(tid) = resolve_callee(&func.file_key, handler_name, None) {
                         discovered_isr_ids.insert(tid.clone());
                         let virt_id = format!("virt:irq:{}", handler_name);
                         add_virt(
@@ -659,6 +803,7 @@ fn handle_async_registration_primitive<F, V, E>(
                             label: format!("注册{} ({})", role, cname),
                             registered_at: Some(format!("{}:{}", func.rel_file, call.line)),
                             call_site_line: Some(call.line),
+                            call_site_range: Some(call.range),
                             call_site_file: Some(func.rel_file.clone()),
                             call_site_expr: Some(call.expr.clone()),
                             conditions: call.conditions.clone(),
@@ -671,6 +816,7 @@ fn handle_async_registration_primitive<F, V, E>(
                             label: format!("{} 中断触发", role),
                             registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, func.name)),
                             call_site_line: Some(call.line),
+                            call_site_range: Some(call.range),
                             call_site_file: Some(func.rel_file.clone()),
                             call_site_expr: Some(call.expr.clone()),
                             conditions: Vec::new(),
@@ -689,7 +835,7 @@ fn handle_async_registration_primitive<F, V, E>(
                 var_arg.address_of_ident.as_deref().or(var_arg.ident.as_deref()),
                 fn_arg.ident.as_deref(),
             ) {
-                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+                if let Some(tid) = resolve_callee(&func.file_key, fn_name, None) {
                     let clean_v = clean_work_var_name(vraw);
                     work_slots.entry(clean_v).or_default().push((
                         tid.clone(),
@@ -705,6 +851,7 @@ fn handle_async_registration_primitive<F, V, E>(
                         label: format!("绑定工作队列 ({})", cname),
                         registered_at: Some(format!("{}:{}", func.rel_file, call.line)),
                         call_site_line: Some(call.line),
+                        call_site_range: Some(call.range),
                         call_site_file: Some(func.rel_file.clone()),
                         call_site_expr: Some(call.expr.clone()),
                         conditions: call.conditions.clone(),
@@ -722,7 +869,7 @@ fn handle_async_registration_primitive<F, V, E>(
                 var_arg.address_of_ident.as_deref().or(var_arg.ident.as_deref()),
                 fn_arg.ident.as_deref(),
             ) {
-                if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+                if let Some(tid) = resolve_callee(&func.file_key, fn_name, None) {
                     let clean_v = clean_work_var_name(vraw);
                     timer_slots.entry(clean_v).or_default().push((
                         tid.clone(),
@@ -738,6 +885,7 @@ fn handle_async_registration_primitive<F, V, E>(
                         label: format!("绑定定时器 ({})", cname),
                         registered_at: Some(format!("{}:{}", func.rel_file, call.line)),
                         call_site_line: Some(call.line),
+                        call_site_range: Some(call.range),
                         call_site_file: Some(func.rel_file.clone()),
                         call_site_expr: Some(call.expr.clone()),
                         conditions: call.conditions.clone(),
@@ -767,7 +915,7 @@ fn handle_async_registration_primitive<F, V, E>(
 
     if let Some((fn_idx, stk_idx, mul, kind_lbl)) = task_spec {
         if let Some(fn_name) = call.args.get(fn_idx).and_then(|a| a.ident.as_deref()) {
-            if let Some(tid) = resolve_callee(&func.rel_file, fn_name, None) {
+            if let Some(tid) = resolve_callee(&func.file_key, fn_name, None) {
                 if let Some(si) = stk_idx {
                     if let Some(stk_raw) = call.args.get(si).map(|a| a.raw_text.trim()) {
                         if let Ok(val) = stk_raw.parse::<u32>() {
@@ -783,6 +931,7 @@ fn handle_async_registration_primitive<F, V, E>(
                     label: format!("启动线程/任务 [{}]", kind_lbl),
                     registered_at: Some(format!("{}:{} ({})", func.rel_file, call.line, cname)),
                     call_site_line: Some(call.line),
+                    call_site_range: Some(call.range),
                     call_site_file: Some(func.rel_file.clone()),
                     call_site_expr: Some(call.expr.clone()),
                     conditions: call.conditions.clone(),

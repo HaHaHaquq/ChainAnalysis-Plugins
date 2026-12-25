@@ -65,6 +65,8 @@ export interface SymbolNodeDto {
   isWeak: boolean;
   isCallback: boolean;
   isIsr: boolean;
+  isIsrReachable?: boolean;
+  hasRaceRisk?: boolean;
   hasStateMachine: boolean;
   stackBytes: number;
   frameOverheadBytes: number;
@@ -82,6 +84,12 @@ export interface SymbolNodeDto {
 }
 
 export interface RelationEdgeDto {
+  dispatchContexts?: {
+    receiver: string;
+    allocatedTypes: string[];
+    predicates: string[];
+    conditions: string[];
+  }[];
   id: string;
   source: string;
   target: string;
@@ -89,22 +97,74 @@ export interface RelationEdgeDto {
   relationType: EdgeRelationType;
   label?: string | null;
   registeredAt?: string | null;
+  registeredAbsPath?: string | null;
+  registeredLine?: number | null;
   callSiteLine?: number | null;
+  callSiteRange?: { line: number; column: number; endLine: number; endColumn: number } | null;
   callSiteFile?: string | null;
   callSiteExpr?: string | null;
   conditions: string[];
 }
 
+export type ExecDomainKind =
+  | "MAIN"
+  | "ISR"
+  | "RTOS_TASK"
+  | "INITCALL"
+  | "TABLE_REG"
+  | "DRIVER_OPS";
+
+export interface EntryPathDto {
+  entryId: string;
+  entryName: string;
+  domain: ExecDomainKind;
+  file: string;
+  lineStart: number;
+  tag: string;
+  crossesAsync: boolean;
+  pathNodeIds: string[];
+  pathNodeNames: string[];
+  pathEdgeIds: string[];
+  syncStackBytes: number;
+}
+
+export interface SharedGlobalRiskDto {
+  name: string;
+  typeStr: string;
+  file: string;
+  line: number;
+  isrAccessors: string[];
+  taskAccessors: string[];
+  isRaceRisk: boolean;
+  centerAccess: string;
+}
+
+export interface CallChainContextDto {
+  isrReachable: boolean;
+  taskReachable: boolean;
+  isrEntries: string[];
+  taskEntries: string[];
+  tableRegistrations: string[];
+  entryPaths: EntryPathDto[];
+  sharedGlobals: SharedGlobalRiskDto[];
+  raceGlobalNames: string[];
+  maxSyncStackBytes: number;
+}
+
 export interface ButterflySliceResponse {
+  buildTarget?: string;
   center: SymbolNodeDto;
   upstreamNodes: SymbolNodeDto[];
   downstreamNodes: SymbolNodeDto[];
   edges: RelationEdgeDto[];
   totalIncoming: number;
   totalOutgoing: number;
+  callContext: CallChainContextDto;
 }
 
 export interface CursorResolveResponse {
+  originEdgeId?: string;
+  buildTarget?: string;
   focusSymbol: SymbolNodeDto | null;
   enclosingSymbol?: SymbolNodeDto | null;
   matchedBy: string;
@@ -255,6 +315,7 @@ export interface WorkspaceInitSummary {
 }
 
 export interface IndexReadyPayload {
+  targetChange?: "cursor" | "manual";
   domainProfile: DomainProfile;
   sourceKind: ProjectSourceKind;
   totalFiles: number;
